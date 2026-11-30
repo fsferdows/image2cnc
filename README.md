@@ -3,7 +3,7 @@
 **An open-source, pure-Rust raster-to-vector tracing, CNC/CAD vector preparation, and vector illustration studio.**
 
 **Developer:** Fs Ferdows ([fsferdows@icloud.com](mailto:fsferdows@icloud.com))  
-**License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) (built on [VectorCraft](https://github.com/storytold/vectorcraft))
+**License:** Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 
 ---
 
