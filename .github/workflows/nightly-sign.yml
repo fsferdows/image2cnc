@@ -34,7 +34,7 @@ jobs:
       checks: read
       attestations: write
       id-token: write
-    uses: storytold/craft-common-actions/.github/workflows/nightly-release.yml@bf94b15b708089b95c4e2d1c978e66ecf1f2f4f3
+    uses: storytold/craft-common-actions/.github/workflows/nightly-release.yml@622531908d6663cddd95375afd2b9ded8125e458
     with:
       tooling-revision: bf94b15b708089b95c4e2d1c978e66ecf1f2f4f3
       app-name: vectorcraft
