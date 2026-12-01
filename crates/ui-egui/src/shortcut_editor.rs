@@ -471,6 +471,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.fileInfoDialog", "File"),
     ("ui.findAndReplace", "Window › Properties"),
     ("ui.findFontsInFolder", "Type"),
+    ("ui.gcodeOptionsDialog", "File"),
     ("ui.hpglOptionsDialog", "File"),
     ("ui.hyphenation", "Window › Paragraph"),
     ("ui.javascriptFilesDialog", "Window › SVG Interactivity"),

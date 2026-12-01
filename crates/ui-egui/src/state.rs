@@ -969,6 +969,9 @@ pub struct UiState {
     /// The HP-GL Options chosen last (`document.export` HP-GL options; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub hpgl_options: Value,
+    /// The CNC G-Code Options chosen last (`document.export` G-Code options; null: never used).
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub gcode_options: Value,
     /// The Recolor Artwork Preserve checkboxes confirmed last (`preserveWhite`, `preserveBlack`,
     /// `preserveGrays`; null: never used): its dialog opens with them (#2960).
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -1577,6 +1580,7 @@ impl Default for UiState {
             dxf_options: Value::Null,
             eps_options: Value::Null,
             hpgl_options: Value::Null,
+            gcode_options: Value::Null,
             recolor_preserve: Value::Null,
             rearrange_artboards_spacing: Value::Null,
             dxf_import: Value::Null,

@@ -881,3 +881,30 @@ fn grouping_selected_anchors_by_path_compares_each_path_a_bounded_number_of_time
     assert_eq!(grouped[5].1, vec![5, 9]);
     assert!(compared.get() < 2 * 2001, "{} comparisons for 2,001 entries", compared.get());
 }
+
+#[test]
+fn large_traced_selection_caps_bezier_overlay_widgets() {
+    let mut app = blank();
+    let mut ids = Vec::new();
+    for i in 0..50 {
+        let id = id_of(&app.run("shape.rectangle", json!({"x": i * 10, "y": 10, "width": 8, "height": 8})).unwrap());
+        ids.push(id.0);
+    }
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    let group = id_of(&app.run("object.group", json!({})).unwrap());
+    app.run("select.set", json!({"ids": [group.0]})).unwrap();
+    let st = app.session.active().unwrap();
+    let marks = super::anchors(&app, st, "selection", false);
+    assert_eq!(marks.anchor_count, 200);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let view = craft::behavior::CanvasView::new(rect, Point::ZERO, 1.0);
+    assert!(
+        super::overlay_paths_for_view(&marks, &view, rect, "selection").is_empty(),
+        "selection tool skips heavy BezierOverlay parts on multi-path traced artwork"
+    );
+    assert_eq!(
+        super::overlay_paths_for_view(&marks, &view, rect, "directSelection").len(),
+        50,
+        "anchor editing tools keep BezierOverlay within budget"
+    );
+}

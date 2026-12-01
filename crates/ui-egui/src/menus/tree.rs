@@ -93,6 +93,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     vec![
                         c("Export for Screens…", "file.exportForScreens"),
                         c("Export As…", "file.exportAs"),
+                        c("Export CNC G-Code…", "ui.gcodeOptionsDialog"),
                         c("Export As SVG…", "file.export.svg"),
                         c("Export As PNG…", "file.export.png"),
                         c("Save for Web (Legacy)…", "file.saveForWeb"),

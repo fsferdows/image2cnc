@@ -42,7 +42,8 @@ const KEY_ANCHOR_GAP: f32 = 2.0;
 const ORIGIN_RADIUS: f32 = 2.5;
 
 /// The outlines of the selected objects in one layer colour, as the `SelectionOutline` takes them.
-pub(super) struct Outlined {
+#[derive(Clone)]
+pub(crate) struct Outlined {
     /// The layer colour of every path in it.
     pub color: Color32,
     /// The outlines, in document units.
@@ -54,9 +55,12 @@ pub(super) struct Outlined {
 }
 
 /// What the anchors layer draws: the paths with their anchors, which are selected, and how they look.
-pub(super) struct Anchors {
+#[derive(Clone)]
+pub(crate) struct Anchors {
     /// The paths whose anchors show, keyed by node id.
     pub paths: Vec<EditPath>,
+    /// Total anchor count across [`Self::paths`].
+    pub anchor_count: usize,
     /// The selected anchors and the selected segment.
     pub selection: PathSelection,
     /// Anchors as squares, or as circles under the Curvature tool.
@@ -78,8 +82,8 @@ pub(super) struct Hovered {
 }
 
 /// The dots of the selection: where each is, in document units, and its layer colour.
-#[derive(Default)]
-pub(super) struct Dots {
+#[derive(Clone, Default)]
+pub(crate) struct Dots {
     /// Point type's origin.
     pub origins: Vec<(Point, Color32)>,
     /// The centre point of an object that shows it (Attributes › Show Center).
@@ -88,6 +92,41 @@ pub(super) struct Dots {
     pub key_anchor: Option<(Point, Color32)>,
     /// Points bigger or smaller than the default anchor size.
     pub grow: f32,
+}
+
+/// Cache key for [`outlines`].
+#[derive(Clone, PartialEq)]
+pub(crate) struct OutlinesKey {
+    uid: u64,
+    revision: u64,
+    selection: vectorcraft_doc::Selection,
+    hides: ViewHides,
+    hidden: bool,
+}
+
+/// Cache key for [`anchors`].
+#[derive(Clone, PartialEq)]
+pub(crate) struct AnchorsKey {
+    uid: u64,
+    revision: u64,
+    selection: vectorcraft_doc::Selection,
+    hides: ViewHides,
+    hidden: bool,
+    curvature: bool,
+    tool_points: bool,
+    show_handles_multiple: bool,
+    options: PathOptionsSettings,
+}
+
+/// Cache key for [`dots`].
+#[derive(Clone, PartialEq)]
+pub(crate) struct DotsKey {
+    uid: u64,
+    revision: u64,
+    selection: vectorcraft_doc::Selection,
+    hides: ViewHides,
+    hidden: bool,
+    grow: f32,
 }
 
 /// A hash of what a `SelectionOutline` is given: every element of `paths` and of `key`, the element kinds, and
@@ -266,6 +305,7 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     let prefs = &app.session.prefs;
     let mut out = Anchors {
         paths: vec![],
+        anchor_count: 0,
         selection: PathSelection::default(),
         shown: if curvature { AnchorsShown::Curvature } else { AnchorsShown::All },
         handles: if prefs.show_handles_multiple_anchors { HandlesShown::Selected } else { HandlesShown::OneAnchor },
@@ -324,6 +364,7 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
         segment.map(|(_, at)| at),
     );
     selection.others = by_key(chosen.into_iter().filter(|(key, _)| Some(*key) != primary));
+    out.anchor_count = out.paths.iter().map(EditPath::anchor_count).sum();
     out.selection = selection;
     out
 }
@@ -603,6 +644,111 @@ fn tool_draws_points(app: &mut VectorcraftApp) -> bool {
     app.session.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::CurvePoint { .. }))
 }
 
+const NON_ANCHOR_TOOL_OVERLAY_LIMIT: usize = 128;
+const ANCHOR_TOOL_OVERLAY_LIMIT: usize = 512;
+
+fn is_anchor_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "directSelection"
+            | "groupSelection"
+            | "lasso"
+            | "pen"
+            | "addAnchor"
+            | "deleteAnchor"
+            | "convertAnchor"
+            | "curvature"
+            | "anchorPoint"
+    )
+}
+
+fn outlines_cached(app: &mut VectorcraftApp) -> Option<std::sync::Arc<Vec<Outlined>>> {
+    let hides = ViewHides::of(app);
+    let hide_all = hidden(app);
+    let st = app.session.active()?;
+    let key = OutlinesKey { uid: st.uid, revision: st.revision, selection: st.selection.clone(), hides, hidden: hide_all };
+    if let Some((cached_key, outlines)) = &app.canvas.selection_outlines
+        && *cached_key == key
+    {
+        return Some(std::sync::Arc::clone(outlines));
+    }
+    let built = std::sync::Arc::new(outlines(app, st));
+    app.canvas.selection_outlines = Some((key, std::sync::Arc::clone(&built)));
+    Some(built)
+}
+
+fn anchors_cached(app: &mut VectorcraftApp, tool: &str, tool_points: bool) -> Option<std::sync::Arc<Anchors>> {
+    let hides = ViewHides::of(app);
+    let hide_all = hidden(app);
+    let curvature = tool == "curvature";
+    let prefs = &app.session.prefs;
+    let show_handles_multiple = prefs.show_handles_multiple_anchors;
+    let options = path_options(prefs);
+    let st = app.session.active()?;
+    let key = AnchorsKey {
+        uid: st.uid,
+        revision: st.revision,
+        selection: st.selection.clone(),
+        hides,
+        hidden: hide_all,
+        curvature,
+        tool_points,
+        show_handles_multiple,
+        options,
+    };
+    if let Some((cached_key, marks)) = &app.canvas.selection_anchors
+        && *cached_key == key
+    {
+        return Some(std::sync::Arc::clone(marks));
+    }
+    let built = std::sync::Arc::new(anchors(app, st, tool, tool_points));
+    app.canvas.selection_anchors = Some((key, std::sync::Arc::clone(&built)));
+    Some(built)
+}
+
+fn dots_cached(app: &mut VectorcraftApp) -> Option<std::sync::Arc<Dots>> {
+    let hides = ViewHides::of(app);
+    let hide_all = hidden(app);
+    let grow_px = grow(&app.session.prefs);
+    let st = app.session.active()?;
+    let key = DotsKey { uid: st.uid, revision: st.revision, selection: st.selection.clone(), hides, hidden: hide_all, grow: grow_px };
+    if let Some((cached_key, dots_val)) = &app.canvas.selection_dots
+        && *cached_key == key
+    {
+        return Some(std::sync::Arc::clone(dots_val));
+    }
+    let built = std::sync::Arc::new(dots(app, st));
+    app.canvas.selection_dots = Some((key, std::sync::Arc::clone(&built)));
+    Some(built)
+}
+
+/// Filters `marks.paths` to a viewport-bounded slice so `BezierOverlay` never registers thousands
+/// of interactive knots per frame on zoomed-out traced artwork.
+fn overlay_paths_for_view(marks: &Anchors, view: &craft::behavior::CanvasView, rect: egui::Rect, tool: &str) -> Vec<EditPath> {
+    if marks.paths.is_empty() || (!is_anchor_tool(tool) && marks.anchor_count > NON_ANCHOR_TOOL_OVERLAY_LIMIT) {
+        return Vec::new();
+    }
+    if marks.anchor_count <= ANCHOR_TOOL_OVERLAY_LIMIT {
+        return marks.paths.clone();
+    }
+    let near = rect.expand(16.0);
+    let mut kept = Vec::new();
+    let mut total = 0usize;
+    for path in &marks.paths {
+        let on_screen = path.subpaths.iter().flat_map(|s| &s.knots).any(|k| near.contains(view.to_screen(k.anchor)));
+        if !on_screen && marks.selection.path != Some(path.key) {
+            continue;
+        }
+        let n = path.anchor_count();
+        if total + n > ANCHOR_TOOL_OVERLAY_LIMIT {
+            break;
+        }
+        total += n;
+        kept.push(path.clone());
+    }
+    kept
+}
+
 /// Shows the selection's marks in the canvas body, in the order the old canvas drew them: the hover outline, the
 /// outlines, the anchors, then the dots. They show only with the edges on and outside a Revolve edit. A `Pane` body is
 /// display-only, so it shows no hover.
@@ -622,36 +768,39 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         wait.is_none()
     };
     // While Cmd is held, the marks of the selection tool a press borrows.
-    let tool = super::shown_tool(app, ui.ctx());
+    let tool = super::shown_tool(app, ui.ctx()).to_string();
     let hovered = match (kind, app.hover_doc) {
         (BodyKind::Pane, _) | (_, None) => None,
-        (_, Some(at)) => hover_target(app, tool, at, super::held_mods(ui.ctx()), space.view.zoom, still),
+        (_, Some(at)) => hover_target(app, &tool, at, super::held_mods(ui.ctx()), space.view.zoom, still),
     };
-    let Some(st) = app.session.active() else { return };
     if let Some(h) = hovered {
         HoverOutline::new("Object highlight", Some(HoverShape::Path(h.path))).color(DataColor::new(h.color)).show_at(ui, rect);
     }
-    for o in outlines(app, st) {
-        let mut outline = SelectionOutline::solid("Selection", &o.paths).color(DataColor::new(o.color)).revision(o.revision);
-        if let Some(key) = &o.key {
-            outline = outline.key(key);
+    if let Some(outlined) = outlines_cached(app) {
+        for o in outlined.iter() {
+            let mut outline = SelectionOutline::solid("Selection", &o.paths).color(DataColor::new(o.color)).revision(o.revision);
+            if let Some(key) = &o.key {
+                outline = outline.key(key);
+            }
+            outline.show_at(ui, rect);
         }
-        outline.show_at(ui, rect);
     }
-    let marks = anchors(app, st, tool, tool_points);
-    if !marks.paths.is_empty() {
-        let mut paths = marks.paths;
-        // The marks only show the selection: the tools make the edits.
-        let _ = BezierOverlay::new("Anchors", Bind::bound(&mut paths), &marks.selection)
-            .tool(BezierTool::Anchors)
-            .handles(marks.handles)
-            .anchors(marks.shown)
-            .segment_mark(marks.segment_mark)
-            .path_options(&marks.options)
-            .show_at(ui, rect);
+    if let Some(marks) = anchors_cached(app, &tool, tool_points) {
+        let mut paths = overlay_paths_for_view(&marks, &space.view, rect, &tool);
+        if !paths.is_empty() {
+            // The marks only show the selection: the tools make the edits.
+            let _ = BezierOverlay::new("Anchors", Bind::bound(&mut paths), &marks.selection)
+                .tool(BezierTool::Anchors)
+                .handles(marks.handles)
+                .anchors(marks.shown)
+                .segment_mark(marks.segment_mark)
+                .path_options(&marks.options)
+                .show_at(ui, rect);
+        }
     }
-    let dots = dots(app, st);
-    if !(dots.centers.is_empty() && dots.origins.is_empty() && dots.key_anchor.is_none()) {
+    if let Some(dots) = dots_cached(app)
+        && !(dots.centers.is_empty() && dots.origins.is_empty() && dots.key_anchor.is_none())
+    {
         SelectionDots { common: Common::new(), dots: &dots }.label("Selection dots").show_at(ui, rect);
     }
 }

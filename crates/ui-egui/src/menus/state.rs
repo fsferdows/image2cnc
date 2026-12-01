@@ -393,7 +393,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         "ui.findLinksInFolder" => app.session.active().is_some(),
         "ui.packageDialog" | "docInfo.save" => app.session.active().is_some(),
         "ui.batchDialog" => !app.ui.actions.actions().is_empty(),
-        "ui.epsOptionsDialog" | "ui.hpglOptionsDialog" => app.session.active().is_some(),
+        "ui.epsOptionsDialog" | "ui.hpglOptionsDialog" | "ui.gcodeOptionsDialog" => app.session.active().is_some(),
         "file.saveForWeb" => app.session.active().is_some(),
         // A browser preview opens a file, and the web build has none to open.
         "file.saveForWeb.browser" | "file.export.svg.browser" => app.session.active().is_some() && !crate::io::is_web(app),

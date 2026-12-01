@@ -12,7 +12,7 @@ pub(super) fn c32(rgb: [u8; 3]) -> Color32 {
 /// the canvas does ([`Node::hidden_by_view`]): template layers while View › Hide Template is on,
 /// and paths made into guides while the guides are hidden. The default hides nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct ViewHides {
+pub(crate) struct ViewHides {
     pub(super) templates: bool,
     pub(super) guides: bool,
 }

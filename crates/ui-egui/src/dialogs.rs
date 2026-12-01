@@ -59,6 +59,7 @@ pub mod flattener_presets;
 pub(crate) mod form;
 pub(crate) mod free_distort;
 pub mod freehand;
+pub mod gcode_options;
 pub(crate) mod gradient_stop;
 pub mod graph_data;
 pub mod graph_design;
@@ -236,6 +237,9 @@ mod tests_metafile;
 
 #[cfg(test)]
 mod tests_hpgl;
+
+#[cfg(test)]
+mod tests_gcode;
 
 #[cfg(test)]
 mod tests_tiff_bmp_tga;

@@ -293,7 +293,7 @@ fn formats_list_dxf_and_what_can_not_be_written() {
     }
     assert!(r["writable"].as_array().unwrap().contains(&json!("dxf")));
     let unsupported: Vec<&str> = r["unsupported"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap()).collect();
-    assert_eq!(unsupported, ["dwg", "pmd"]);
+    assert_eq!(unsupported, ["dwg", "pmd", "eng", "art", "jdp"]);
 }
 
 #[test]

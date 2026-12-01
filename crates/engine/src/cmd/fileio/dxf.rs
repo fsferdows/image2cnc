@@ -112,6 +112,24 @@ pub const UNSUPPORTED: &[Unsupported] = &[
         extensions: &["pmd"],
         hint: "PageMaker (.pmd) is not supported: open the layout in PageMaker and export PDF or EPS, or place a PDF export here",
     },
+    Unsupported {
+        id: "eng",
+        label: "ENG (Jingdiao)",
+        extensions: &["eng"],
+        hint: "ENG is a proprietary Beijing Jingdiao format: export CNC G-Code (JDPaint / NCStudio .mmg or Standard .nc) or DXF instead",
+    },
+    Unsupported {
+        id: "art",
+        label: "ArtCAM",
+        extensions: &["art"],
+        hint: "ArtCAM (.art) is a proprietary project format: export CNC G-Code (ArtCAM / Mach3 .tap) or DXF instead",
+    },
+    Unsupported {
+        id: "jdp",
+        label: "JDPaint",
+        extensions: &["jdp"],
+        hint: "JDPaint (.jdp) is a proprietary project format: export CNC G-Code (JDPaint / NCStudio .mmg) or DXF instead",
+    },
 ];
 
 /// The unsupported format an id or extension (any case, leading dot allowed) names.

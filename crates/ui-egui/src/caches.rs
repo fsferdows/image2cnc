@@ -187,6 +187,12 @@ pub struct CanvasCache {
     pub map_surfaces: Option<MapSurfacesCache>,
     /// The command palette's built rows, for the palette's build key.
     pub(crate) palette: Option<(crate::palette::BuildKey, Arc<crate::palette::Built>)>,
+    /// Cached selection outlines keyed by `(uid, revision, selection, hides, hidden)`.
+    pub(crate) selection_outlines: Option<(canvas::selection::OutlinesKey, Arc<Vec<canvas::selection::Outlined>>)>,
+    /// Cached anchor overlay inputs keyed by `(uid, revision, selection, hides, prefs, tool)`.
+    pub(crate) selection_anchors: Option<(canvas::selection::AnchorsKey, Arc<canvas::selection::Anchors>)>,
+    /// Cached selection dots keyed by `(uid, revision, selection, hides, grow)`.
+    pub(crate) selection_dots: Option<(canvas::selection::DotsKey, Arc<canvas::selection::Dots>)>,
 }
 
 /// [`CanvasCache::doc_info`]: (document uid, revision, selection only, whether Objects is shown

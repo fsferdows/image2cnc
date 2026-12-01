@@ -10,7 +10,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamRe
 use serde_json::Value;
 
 use super::host::{self, HeldOptions};
-use super::{dxf_options, eps_options, export_as, hpgl_options, office_export, png_options, save_options, svg_options, text_export};
+use super::{dxf_options, eps_options, export_as, gcode_options, hpgl_options, office_export, png_options, save_options, svg_options, text_export};
 use crate::VectorcraftApp;
 
 /// What runs once the dialog that confirmed has closed. It has no reply to give: its failure goes to the status
@@ -49,6 +49,8 @@ pub(crate) enum Export {
         /// The uid of the document the pens are read from.
         doc: u64,
     },
+    /// CNC G-Code Options.
+    Gcode,
     /// Save for Office Documents.
     Office,
     /// Text Export Options.
@@ -160,6 +162,7 @@ fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFields) -> Resu
         Export::EpsCustom { parent } => confirm_custom(app, *parent, fields),
         Export::Dxf => dxf_options::confirm(app, open, fields),
         Export::Hpgl { .. } => hpgl_options::confirm(app, open, fields),
+        Export::Gcode => gcode_options::confirm(app, open, fields),
         Export::Office => office_export::confirm(app, open, fields),
         Export::Text { source } => text_export::confirm(app, open, source.as_ref(), fields),
         Export::Save { .. } => save_options::confirm(app, open, fields),

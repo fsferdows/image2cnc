@@ -1,6 +1,6 @@
 use super::super::unique_name;
 use super::{
-    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, hpgl, json, metafile, native, pdf, screens, svg, text,
+    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, gcode, hpgl, json, metafile, native, pdf, screens, svg, text,
     unsupported,
 };
 
@@ -561,6 +561,17 @@ pub const FORMATS: &[Format] = &[
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
+    // RS-274 CNC G-Code programs written by `vectorcraft_cad::gcode` (.nc, .tap, .mmg, .gcode, .cnc).
+    Format {
+        id: "gcode",
+        label: "CNC G-Code",
+        extensions: &["nc", "tap", "mmg", "gcode", "cnc"],
+        mime: "text/x-gcode",
+        read: false,
+        write: true,
+        raster: false,
+        options: gcode::OPTIONS,
+    },
 ];
 
 /// Every extension `document.open` reads (the "All readable files" filter of open dialogs).

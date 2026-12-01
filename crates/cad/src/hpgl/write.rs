@@ -57,7 +57,7 @@ pub const MAX_PENS: usize = 255;
 const MAX_POINTS: usize = if cfg!(test) { 100_000 } else { 10_000_000 };
 /// The most work sorting paths and finding which lie inside others may take, over the whole plot:
 /// one for each point or box compared.
-const MAX_SORT_WORK: u64 = if cfg!(test) { 100_000 } else { 500_000_000 };
+pub(crate) const MAX_SORT_WORK: u64 = if cfg!(test) { 100_000 } else { 500_000_000 };
 /// The most edge tests clipping masks may take, over the whole plot.
 const MAX_CLIP_TESTS: u64 = if cfg!(test) { 1_000_000 } else { 200_000_000 };
 /// The most points the clipping masks around an object may hold, together.
@@ -212,72 +212,10 @@ pub fn check_region(region: Rect) -> Result<(), String> {
 /// [`export`] does with `opts.region`. The plots share one pen numbering, so a color is the same
 /// pen in each, and one point budget.
 pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> Result<Vec<HpglOutput>, String> {
-    for r in regions {
-        check_region(*r)?;
-    }
-    let regions: Vec<Rect> = regions.iter().map(|r| r.abs()).collect();
-    if !TOLERANCE_RANGE.contains(&opts.tolerance) {
-        return Err("the curve tolerance must be from 0.01 to 10 points".into());
-    }
     if opts.pens.len() > MAX_PENS {
         return Err("the pen table holds more than 255 pens".into());
     }
-    let tolerance = opts.tolerance;
-    // Layers the plot leaves out go first: baking can wrap one in art that would be drawn (its
-    // crop marks).
-    let shown = plotted(&doc.layers, false).map(|layers| {
-        let mut d = doc.clone();
-        d.layers = layers;
-        d
-    });
-    let doc = shown.as_ref().unwrap_or(doc);
-    let baked = vectorcraft_effects::bake_document(doc);
-    let doc = baked.as_ref().unwrap_or(doc);
-    // Each plot's lines in plotter units, with the points a move doesn't change dropped, and its
-    // warnings.
-    let mut plots: Vec<(Lines, Vec<String>)> = Vec::with_capacity(regions.len());
-    let mut points = 0;
-    for r in regions {
-        // Document space to plotter units, y up.
-        let o = match opts.origin {
-            Origin::BottomLeft => Point::new(r.x0, r.y1),
-            Origin::Center => r.center(),
-        };
-        let span = MAX_COORD as f64 / PLU_PER_PT;
-        let range = Rect::new(o.x - span, o.y - span, o.x + span, o.y + span);
-        let mut walk = Walk::new(doc, r.intersect(range), tolerance);
-        walk.points = points;
-        // Only a region past the range can have art the range cuts off.
-        if r.intersect(range) != r {
-            walk.range = Some((range, r));
-            walk.asked = Region::new(vec![corners(r)], FillRule::NonZero);
-        }
-        for l in &doc.layers {
-            walk.node(l, false);
-        }
-        points = walk.points;
-        let Walk { runs, warnings, .. } = walk;
-        let to_plu = |p: Point| {
-            let x = ((p.x - o.x) * PLU_PER_PT).round().clamp(-(MAX_COORD as f64), MAX_COORD as f64) as i64;
-            let y = ((o.y - p.y) * PLU_PER_PT).round().clamp(-(MAX_COORD as f64), MAX_COORD as f64) as i64;
-            (x, y)
-        };
-        let lines = runs
-            .into_iter()
-            .filter_map(|run| {
-                let mut pts: Vec<(i64, i64)> = Vec::with_capacity(run.points.len());
-                for p in run.points {
-                    let q = to_plu(p);
-                    if pts.last() != Some(&q) {
-                        pts.push(q);
-                    }
-                }
-                // A line shorter than a plotter unit draws nothing and takes no pen.
-                (pts.len() >= 2).then_some((run.rgb, pts))
-            })
-            .collect();
-        plots.push((lines, warnings));
-    }
+    let plots = extract_polylines(doc, regions, opts.tolerance, opts.origin, PLU_PER_PT, Some(MAX_COORD as f64))?;
     let mut pen_warnings = vec![];
     let colors: Vec<[u8; 3]> = plots.iter().flat_map(|(lines, _)| lines.iter().map(|(c, _)| *c)).collect();
     let (pens, of_line) = assign_pens(&colors, &opts.pens, &mut pen_warnings);
@@ -312,10 +250,93 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
     Ok(out)
 }
 
-/// A plot's lines in plotter units, each with its color.
-type Lines = Vec<([u8; 3], Vec<(i64, i64)>)>;
+/// Flattens, clips, and quantizes each region's visible paths into integer polylines in Cartesian
+/// y-up units (`scale_per_pt` per document point, measured from `origin`).
+pub(crate) fn extract_polylines(
+    doc: &Document,
+    regions: &[Rect],
+    tolerance: f64,
+    origin: Origin,
+    scale_per_pt: f64,
+    max_coord: Option<f64>,
+) -> Result<Vec<(Lines, Vec<String>)>, String> {
+    for r in regions {
+        check_region(*r)?;
+    }
+    let regions: Vec<Rect> = regions.iter().map(|r| r.abs()).collect();
+    if !TOLERANCE_RANGE.contains(&tolerance) {
+        return Err("the curve tolerance must be from 0.01 to 10 points".into());
+    }
+    // Layers the plot leaves out go first: baking can wrap one in art that would be drawn (its
+    // crop marks).
+    let shown = plotted(&doc.layers, false).map(|layers| {
+        let mut d = doc.clone();
+        d.layers = layers;
+        d
+    });
+    let doc = shown.as_ref().unwrap_or(doc);
+    let baked = vectorcraft_effects::bake_document(doc);
+    let doc = baked.as_ref().unwrap_or(doc);
+    let mut plots: Vec<(Lines, Vec<String>)> = Vec::with_capacity(regions.len());
+    let mut points = 0;
+    for r in regions {
+        // Document space to Cartesian units, y up.
+        let o = match origin {
+            Origin::BottomLeft => Point::new(r.x0, r.y1),
+            Origin::Center => r.center(),
+        };
+        let (walk_rect, range_rect) = match max_coord {
+            Some(limit) => {
+                let span = limit / scale_per_pt;
+                let range = Rect::new(o.x - span, o.y - span, o.x + span, o.y + span);
+                (r.intersect(range), Some(range))
+            }
+            None => (r, None),
+        };
+        let mut walk = Walk::new(doc, walk_rect, tolerance);
+        walk.points = points;
+        if let Some(range) = range_rect
+            && r.intersect(range) != r
+        {
+            walk.range = Some((range, r));
+            walk.asked = Region::new(vec![corners(r)], FillRule::NonZero);
+        }
+        for l in &doc.layers {
+            walk.node(l, false);
+        }
+        points = walk.points;
+        let Walk { runs, warnings, .. } = walk;
+        let quantize = |p: Point| {
+            let mut x = (p.x - o.x) * scale_per_pt;
+            let mut y = (o.y - p.y) * scale_per_pt;
+            if let Some(limit) = max_coord {
+                x = x.clamp(-limit, limit);
+                y = y.clamp(-limit, limit);
+            }
+            (x.round() as i64, y.round() as i64)
+        };
+        let lines = runs
+            .into_iter()
+            .filter_map(|run| {
+                let mut pts: Vec<(i64, i64)> = Vec::with_capacity(run.points.len());
+                for p in run.points {
+                    let q = quantize(p);
+                    if pts.last() != Some(&q) {
+                        pts.push(q);
+                    }
+                }
+                (pts.len() >= 2).then_some((run.rgb, pts))
+            })
+            .collect();
+        plots.push((lines, warnings));
+    }
+    Ok(plots)
+}
 
-fn warn(warnings: &mut Vec<String>, w: &str) {
+/// A plot's lines in plotter units, each with its color.
+pub(crate) type Lines = Vec<([u8; 3], Vec<(i64, i64)>)>;
+
+pub(crate) fn warn(warnings: &mut Vec<String>, w: &str) {
     if !warnings.iter().any(|x| x == w) {
         warnings.push(w.to_string());
     }
@@ -381,7 +402,7 @@ fn box_dist2(p: (i64, i64), b: [i64; 4]) -> i128 {
 /// With `inside_first`, a path is drawn only once every path lying inside it ([`nest::outer`]) is.
 /// Once `work` is spent, the paths left keep paint order, each after the paths inside it with
 /// `inside_first`, with a note in `notes`. Returns where the pen stops.
-fn reorder(
+pub(crate) fn reorder(
     paths: &mut Vec<Vec<(i64, i64)>>,
     mut at: (i64, i64),
     work: &mut u64,

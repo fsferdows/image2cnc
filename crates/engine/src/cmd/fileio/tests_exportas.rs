@@ -395,3 +395,27 @@ fn a_first_ai_save_keeps_only_the_options_it_is_given() {
     assert_eq!(o["options"]["compress"]["value"], json!(true), "{o}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn gcode_export_writes_ready_to_run_cnc_toolpath_and_blocks_unknown_key() {
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap();
+    let res = s
+        .execute(
+            "document.export",
+            &json!({"format": "gcode", "cncPreset": "mach3", "gcodeUnit": "mm", "cutDepth": 2.0, "passDepth": 1.0}),
+        )
+        .unwrap();
+    let gcode = String::from_utf8(b64(&res)).unwrap();
+    assert!(gcode.contains("G21 G90 G17"), "{gcode}");
+    assert!(gcode.contains("G1 Z-1.000"), "{gcode}");
+    assert!(gcode.contains("G1 Z-2.000"), "{gcode}");
+    assert!(gcode.contains("M30"), "{gcode}");
+    assert!(!res["warnings"].to_string().contains("was not used"), "{res}");
+    // Format selection also works cleanly.
+    s.execute("select.all", &json!({})).unwrap();
+    let sel = s.execute("document.exportSelection", &json!({"format": "gcode", "cncPreset": "ncstudio"})).unwrap();
+    let mmg = String::from_utf8(b64(&sel)).unwrap();
+    assert!(mmg.starts_with("%\n"), "{mmg}");
+    assert!(mmg.contains("G00 Z5.000"), "{mmg}");
+}
