@@ -38,8 +38,15 @@ jobs:
           curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz" \
             | tar -xz -C /tmp
           sudo cp /tmp/binaryen-version_133/bin/wasm-opt /usr/local/bin/wasm-opt-bin
-          printf '#!/usr/bin/env bash\nexec /usr/local/bin/wasm-opt-bin --enable-simd "$@"\n' \
-            | sudo tee /usr/local/bin/wasm-opt >/dev/null
+          sudo tee /usr/local/bin/wasm-opt >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          for arg in "$@"; do
+            if [[ "$arg" == "--version" || "$arg" == "--help" || "$arg" == "-h" ]]; then
+              exec /usr/local/bin/wasm-opt-bin "$@"
+            fi
+          done
+          exec /usr/local/bin/wasm-opt-bin --all-features "$@"
+          EOF
           sudo chmod +x /usr/local/bin/wasm-opt
           wasm-opt --version
 
@@ -80,4 +87,4 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy dist/web --project-name=image2cnc --commit-dirty=true
+          command: pages deploy dist/web --project-name=image2cnc --branch=main --commit-dirty=true
