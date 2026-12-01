@@ -19,17 +19,6 @@ def build_loader_script(manifests: list[dict[str, object]]) -> str:
   const TARGETS = {payload};
   const byName = new Map(TARGETS.map((m) => [m.name, m]));
   const origFetch = window.fetch.bind(window);
-  let loadedBytes = 0;
-  const totalBytes = TARGETS.reduce((acc, m) => acc + m.totalBytes, 0);
-
-  function updateProgress(bytes) {{
-    loadedBytes += bytes;
-    const el = document.getElementById("vectorcraft_loading");
-    if (!el || totalBytes <= 0) return;
-    const loadedMb = (loadedBytes / (1024 * 1024)).toFixed(1);
-    const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
-    el.textContent = "Loading Image2cnc\\u2026 " + loadedMb + " / " + totalMb + " MB";
-  }}
 
   function resolveUrl(input) {{
     if (typeof input === "string") return input;
@@ -62,7 +51,6 @@ def build_loader_script(manifests: list[dict[str, object]]) -> str:
             while (true) {{
               const step = await reader.read();
               if (step.done) break;
-              updateProgress(step.value.byteLength);
               controller.enqueue(step.value);
             }}
           }}
@@ -78,7 +66,6 @@ def build_loader_script(manifests: list[dict[str, object]]) -> str:
       statusText: "OK",
       headers: {{
         "Content-Type": "application/wasm",
-        "Content-Length": String(manifest.totalBytes),
       }},
     }});
   }}
@@ -98,13 +85,16 @@ def build_loader_script(manifests: list[dict[str, object]]) -> str:
 def split_file(wasm_path: Path) -> dict[str, object]:
     total = wasm_path.stat().st_size
     parts: list[str] = []
+    stem = wasm_path.stem
     with wasm_path.open("rb") as src:
         idx = 0
         while True:
             buf = src.read(CHUNK_SIZE)
             if not buf:
                 break
-            part_name = f"{wasm_path.name}.part{idx:02d}"
+            # End chunks with .wasm so Cloudflare Pages applies Content-Type: application/wasm
+            # and automatic Brotli compression from _headers.
+            part_name = f"{stem}.part{idx:02d}.wasm"
             (wasm_path.parent / part_name).write_bytes(buf)
             parts.append(part_name)
             idx += 1
@@ -150,7 +140,9 @@ def main() -> int:
         return 1
 
     oversized = sorted(
-        p for p in web_dir.glob("*.wasm") if p.is_file() and p.stat().st_size > CHUNK_SIZE
+        p
+        for p in web_dir.glob("*.wasm")
+        if p.is_file() and ".part" not in p.name and p.stat().st_size > CHUNK_SIZE
     )
     if not oversized:
         print("All WASM files are <= 20 MiB; no chunking needed.")

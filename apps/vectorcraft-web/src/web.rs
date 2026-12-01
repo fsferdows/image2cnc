@@ -373,6 +373,7 @@ fn notice(lines: &[&str]) {
         }
     };
     el.set_text_content(None);
+    el.set_attribute("style", "display:flex").ok();
     for line in lines {
         if let Ok(p) = document.create_element("p") {
             p.set_text_content(Some(i18n::message(i18n::system_lang(), line).as_str()));

@@ -44,7 +44,16 @@ jobs:
               exec /usr/local/bin/wasm-opt-bin "$@"
             fi
           done
-          exec /usr/local/bin/wasm-opt-bin --all-features "$@"
+          exec /usr/local/bin/wasm-opt-bin \
+            --enable-simd \
+            --enable-bulk-memory \
+            --enable-bulk-memory-opt \
+            --enable-nontrapping-float-to-int \
+            --enable-sign-ext \
+            --enable-mutable-globals \
+            --enable-reference-types \
+            --enable-multivalue \
+            "$@"
           EOF
           sudo chmod +x /usr/local/bin/wasm-opt
           wasm-opt --version
@@ -61,6 +70,21 @@ jobs:
           rm -rf ../../dist/web/.stage
           echo "--- Build output ---"
           ls -lh ../../dist/web/
+
+      - name: Verify WASM compiles in V8
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            (async () => {
+              for (const f of fs.readdirSync("dist/web")) {
+                if (!f.endsWith(".wasm")) continue;
+                const bytes = fs.readFileSync(path.join("dist/web", f));
+                const mod = await WebAssembly.compile(bytes);
+                console.log("V8 WebAssembly.compile OK:", f, "exports:", WebAssembly.Module.exports(mod).length);
+              }
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
 
       - name: Split oversized WASM chunks for Cloudflare Pages
         run: python3 scripts/chunk-large-wasm.py dist/web

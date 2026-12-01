@@ -32,12 +32,12 @@
       height: calc(100% - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
       display: block; touch-action: none; }
     #vectorcraft_loading { position: absolute; inset: 0; padding: 24px; box-sizing: border-box; text-align: center;
-      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      display: none; flex-direction: column; align-items: center; justify-content: center;
       color: #b8b8b8; font: 14px/1.5 system-ui, sans-serif; pointer-events: none; }
   </style>
 </head>
 <body>
   <canvas id="vectorcraft_canvas"></canvas>
-  <div id="vectorcraft_loading">Loading Image2cnc&hellip;</div>
+  <div id="vectorcraft_loading"></div>
 </body>
 </html>
