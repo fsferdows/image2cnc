@@ -6,12 +6,11 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-and-deploy:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
-      deployments: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -81,6 +80,28 @@ jobs:
             fi
           done < <(find dist/web -type f -print0)
           exit $fail
+
+      - name: Upload built site artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: dist/web
+          include-hidden-files: true
+          retention-days: 3
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - name: Download built site artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: dist/web
 
       - name: Deploy to Cloudflare Pages
         uses: cloudflare/wrangler-action@v3
