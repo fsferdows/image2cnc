@@ -4270,3 +4270,159 @@ fn steep_noisy_linear_gradient_recovers_gradient_fill() {
     let res = trace(&img, &TraceParams { gradients: true, ignore_white: true, ..preset("6 Colors").unwrap() });
     assert!(res.paths.iter().any(|p| p.gradient.is_some()), "expected linear gradient path to be detected");
 }
+
+#[test]
+fn anti_aliased_rounded_rect_edges_not_inset_by_half_pixel() {
+    use kurbo::Shape;
+    // 4x4 supersampled 200x100 rounded rect (x: 10..210, y: 20..120, r = 6):
+    // long axis-aligned AA edges must not be marked hard and shifted 0.5 px inward.
+    let img = Raster::from_fn(220, 140, |x, y| {
+        let mut inside = 0_u32;
+        for s in 0..16 {
+            let fx = f64::from(x) + (f64::from(s % 4) + 0.5) / 4.0;
+            let fy = f64::from(y) + (f64::from(s / 4) + 0.5) / 4.0;
+            let dx = (fx - 110.0).abs() - 94.0;
+            let dy = (fy - 70.0).abs() - 44.0;
+            if dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) <= 6.0 {
+                inside += 1;
+            }
+        }
+        let v = (255.0 * (1.0 - f64::from(inside) / 16.0)).round() as u8;
+        [v, v, v, 255]
+    });
+
+    for (label, params, max_off) in [
+        ("Default", TraceParams { ignore_white: true, ..preset("Default").unwrap() }, 0.35),
+        ("BW Paths=100", TraceParams { paths: 100.0, ..bw() }, 0.10),
+        ("Auto Color", TraceParams { ignore_white: true, ..preset("Auto Color").unwrap() }, 0.35),
+    ] {
+        let res = trace(&img, &params);
+        assert_eq!(res.paths.len(), 1, "{label}: expected 1 path, got {}", res.paths.len());
+        let bb = res.paths[0].path.to_bezpath().bounding_box();
+        assert!(
+            (bb.x0 - 10.0).abs() < max_off && (bb.y0 - 20.0).abs() < max_off && (bb.x1 - 210.0).abs() < max_off && (bb.y1 - 120.0).abs() < max_off,
+            "{label}: bbox {bb:?} shifted from (10, 20, 210, 120)"
+        );
+    }
+}
+
+#[test]
+fn transparent_circle_and_cutout_fringe_trace_accurately() {
+    let center = Point::new(60.0, 60.0);
+    let r = 40.0;
+
+    // 1. Hard-alpha (0 / 255) circle on transparent background must not collapse to a 2-anchor lens.
+    let crisp = Raster::from_fn(120, 120, |x, y| {
+        let d = (f64::from(x) + 0.5 - center.x).hypot(f64::from(y) + 0.5 - center.y);
+        if d <= r { [0, 0, 0, 255] } else { [0, 0, 0, 0] }
+    });
+    for label in ["Default", "6 Colors"] {
+        let res = trace(&crisp, &preset(label).unwrap());
+        assert_eq!(res.paths.len(), 1, "{label} crisp");
+        assert!(res.paths[0].path.anchor_count() >= 4, "{label} crisp anchors={}", res.paths[0].path.anchor_count());
+        let max_err = along(&res.paths[0].path).iter().map(|p| (p.distance(center) - r).abs()).fold(0.0, f64::max);
+        assert!(max_err < 0.15, "{label} crisp max radial error {max_err:.3}");
+    }
+
+    // 2. Anti-aliased alpha circle on transparent background must stay symmetric across transparency borders.
+    let aa = Raster::from_fn(120, 120, |x, y| {
+        let mut inside = 0_u32;
+        for s in 0..16 {
+            let fx = f64::from(x) + (f64::from(s % 4) + 0.5) / 4.0;
+            let fy = f64::from(y) + (f64::from(s / 4) + 0.5) / 4.0;
+            if (fx - center.x).hypot(fy - center.y) <= r {
+                inside += 1;
+            }
+        }
+        let a = (255.0 * f64::from(inside) / 16.0).round() as u8;
+        [0, 0, 0, a]
+    });
+    for label in ["Default", "6 Colors", "Auto Color", "Black and White Logo"] {
+        let res = trace(&aa, &preset(label).unwrap());
+        assert_eq!(res.paths.len(), 1, "{label} aa");
+        assert!(res.paths[0].path.anchor_count() >= 4, "{label} aa anchors={}", res.paths[0].path.anchor_count());
+        let max_err = along(&res.paths[0].path).iter().map(|p| (p.distance(center) - r).abs()).fold(0.0, f64::max);
+        assert!(max_err < 0.15, "{label} aa max radial error {max_err:.3}");
+    }
+
+    // 3. Small light fringe next to a transparent gap must dissolve to transparent instead of swelling dark shapes.
+    let cutout = Raster::from_fn(120, 80, |x, y| {
+        if !(15..105).contains(&x) {
+            return [0, 0, 0, 0];
+        }
+        if (10..34).contains(&y) || (46..70).contains(&y) {
+            [10, 10, 10, 255]
+        } else if (34..36).contains(&y) && (50..60).contains(&x) {
+            [220, 220, 220, 255]
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+    let res = trace(&cutout, &preset("Black and White Logo").unwrap());
+    let dark_area: f64 = res.paths.iter().map(|p| net_area(&p.path).abs()).sum();
+    let expected_area = 2.0 * 90.0 * 24.0;
+    assert!((dark_area - expected_area).abs() < 60.0, "fringe swelled cutout bars: got area {dark_area:.1} vs {expected_area:.1}");
+}
+
+#[test]
+fn dark_mid_gray_thin_crisp_shapes_preserve_dimensions_in_bw() {
+    use kurbo::Shape;
+    // 1. Crisp 2px and 1px dark-gray [110, 110, 110] bars on white:
+    // un-anti-aliased steps must not shift inward by `(0.5 - turn) / steep`.
+    let img = Raster::from_fn(140, 50, |x, y| {
+        if (10..110).contains(&x) && ((10..12).contains(&y) || (24..25).contains(&y)) { [110, 110, 110, 255] } else { WHITE }
+    });
+    let res = trace(&img, &TraceParams { noise: 0, ..preset("Black and White Logo").unwrap() });
+    assert_eq!(res.paths.len(), 2, "expected 2 crisp bars, got {}", res.paths.len());
+    let boxes: Vec<_> = res.paths.iter().map(|p| p.path.to_bezpath().bounding_box()).collect();
+    let bar2 = boxes.iter().find(|b| (b.y0 - 10.0).abs() < 0.5).expect("2px bar");
+    let bar1 = boxes.iter().find(|b| (b.y0 - 24.0).abs() < 0.5).expect("1px bar");
+    assert!((bar2.width() - 100.0).abs() < 0.1 && (bar2.height() - 2.0).abs() < 0.1, "2px bar bbox={bar2:?}");
+    assert!((bar1.width() - 100.0).abs() < 0.1 && (bar1.height() - 1.0).abs() < 0.1, "1px bar bbox={bar1:?}");
+
+    // 2. Dominant dark-gray [110, 110, 110] graphic (1px bar + larger rect) plus a [0, 0, 0] square:
+    // both the 1px bar and the small pure-black square preserve exact pixel dimensions.
+    let img2 = Raster::from_fn(140, 110, |x, y| {
+        if ((10..110).contains(&x) && ((10..12).contains(&y) || (24..25).contains(&y))) || ((30..100).contains(&x) && (55..95).contains(&y)) {
+            [110, 110, 110, 255]
+        } else if (10..16).contains(&x) && (40..46).contains(&y) {
+            [0, 0, 0, 255]
+        } else {
+            WHITE
+        }
+    });
+    let res2 = trace(&img2, &TraceParams { noise: 0, ..preset("Black and White Logo").unwrap() });
+    assert_eq!(res2.paths.len(), 4, "expected 4 crisp shapes, got {}", res2.paths.len());
+    let boxes2: Vec<_> = res2.paths.iter().map(|p| p.path.to_bezpath().bounding_box()).collect();
+    let bar2 = boxes2.iter().find(|b| (b.y0 - 10.0).abs() < 0.5).expect("2px bar");
+    let bar1 = boxes2.iter().find(|b| (b.y0 - 24.0).abs() < 0.5).expect("1px bar");
+    let sq = boxes2.iter().find(|b| (b.y0 - 40.0).abs() < 0.5).expect("6x6 square");
+    let rect = boxes2.iter().find(|b| (b.y0 - 55.0).abs() < 0.5).expect("70x40 rect");
+    assert!((bar2.width() - 100.0).abs() < 0.1 && (bar2.height() - 2.0).abs() < 0.1, "2px bar bbox={bar2:?}");
+    assert!((bar1.width() - 100.0).abs() < 0.1 && (bar1.height() - 1.0).abs() < 0.1, "1px bar bbox={bar1:?}");
+    assert!((sq.width() - 6.0).abs() < 0.15 && (sq.height() - 6.0).abs() < 0.15, "6x6 square bbox={sq:?}");
+    assert!((rect.width() - 70.0).abs() < 0.1 && (rect.height() - 40.0).abs() < 0.1, "rect bbox={rect:?}");
+}
+
+#[test]
+fn auto_color_ignores_anti_aliased_shoulder_fringe_colors() {
+    // Smooth dark ring on white produces sparse near-black and near-white AA shoulders along the edge:
+    // Auto Color must emit only black + white, not intermediate gray fringe colors.
+    let img = Raster::from_fn(256, 256, |x, y| {
+        let mut inside = 0_u32;
+        for s in 0..16 {
+            let fx = f64::from(x) + (f64::from(s % 4) + 0.5) / 4.0;
+            let fy = f64::from(y) + (f64::from(s / 4) + 0.5) / 4.0;
+            let d = (fx - 128.0).hypot(fy - 128.0);
+            if (60.0..=95.0).contains(&d) {
+                inside += 1;
+            }
+        }
+        let f = f64::from(inside) / 16.0;
+        let v = (255.0 - 250.0 * f).round() as u8;
+        [v, v, v, 255]
+    });
+    let res = trace(&img, &preset("Auto Color").unwrap());
+    assert_eq!(res.palette.len(), 2, "unexpected fringe colors in Auto Color palette: {:?}", res.palette);
+    assert!(res.palette.iter().all(|c| c[0] <= 15 || c[0] >= 245), "expected only black and white entries, got {:?}", res.palette);
+}

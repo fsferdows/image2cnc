@@ -123,14 +123,19 @@ pub(crate) fn denoise_nearest(labels: &mut [u16], w: usize, h: usize, min_area: 
         borders.clear();
         // Pairs are folded together whenever the list doubles, so a big region keeps it short.
         let mut limit = 4096;
+        let mut transp_border = 0usize;
         let mut pixel = head[id as usize];
         while pixel != NONE {
             for j in neighbours(pixel as usize).into_iter().flatten() {
                 if at[j] != NONE {
                     let other = find(&mut parent, at[j]);
-                    if other != id {
+                    if colour[other as usize] == TRANSPARENT {
+                        transp_border += 1;
+                    } else if other != id {
                         borders.push((other, 1));
                     }
+                } else {
+                    transp_border += 1;
                 }
             }
             pixel = next[pixel as usize];
@@ -159,6 +164,11 @@ pub(crate) fn denoise_nearest(labels: &mut [u16], w: usize, h: usize, min_area: 
                 .min_by(|a, b| to(a.0).total_cmp(&to(b.0)).then(b.1.cmp(&a.1)))
             {
                 chosen = nearest;
+            }
+            if transp_border >= longest && to(chosen) > 25.0 {
+                colour[id as usize] = TRANSPARENT;
+                size[id as usize] = 0;
+                continue;
             }
         }
         // All adjacent regions of the chosen colour become connected by this merge. Absorb

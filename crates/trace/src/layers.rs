@@ -118,40 +118,61 @@ impl Layers<'_> {
 
     /// [`Self::shift`] read from the crack's inside pixel only.
     fn shift_one_side(&self, c: Crack) -> f64 {
-        let label = |k: i32| c.at(k).and_then(|i| self.q.labels.get(i).copied()).filter(|&l| l != TRANSPARENT);
-        let (Some(la), Some(lb)) = (label(0), label(1)) else { return 0.0 };
-        if la == lb {
+        let raw_label = |k: i32| c.at(k).and_then(|i| self.q.labels.get(i).copied());
+        let (Some(ra), Some(rb)) = (raw_label(0), raw_label(1)) else { return 0.0 };
+        if ra == rb {
             return 0.0;
         }
-        let bw = self.params.mode == Mode::BlackAndWhite;
-        // Black and White: black is the image's black; white is the lightest pixel within a few
-        // pixels of the crack, the paper as it is here (a scan's paper is darker in one corner than
-        // in another, and read against the image's lightest white it would count as part ink).
-        let black = self.bw_tones[1];
+        let alpha_border = ra == TRANSPARENT || rb == TRANSPARENT;
+        let label = |k: i32| {
+            let l = raw_label(k)?;
+            (alpha_border || l != TRANSPARENT).then_some(l)
+        };
+        let (la, lb) = (ra, rb);
+        let bw = !alpha_border && self.params.mode == Mode::BlackAndWhite;
+        // Black and White: black is the image's black or the darkest opaque pixel nearby (so a
+        // small pure-black feature is not shifted against a lighter dark ground); white is the
+        // lightest opaque pixel within a few pixels of the crack (the paper as it is here: a
+        // scan's paper is darker in one corner than in another, and read against the image's
+        // lightest white it would count as part ink).
+        let opaque_luma = |k: i32| {
+            c.at(k)
+                .and_then(|i| self.img.rgba.get(i * 4..i * 4 + 4))
+                .filter(|p| p[3] >= 128)
+                .map(|p| (f64::from(p[0]) * 299.0 + f64::from(p[1]) * 587.0 + f64::from(p[2]) * 114.0) / 1000.0)
+        };
+        let black = if bw { (-3..=4).filter_map(opaque_luma).fold(f64::INFINITY, f64::min).min(self.bw_tones[1]) } else { self.bw_tones[1] };
         let white = if bw {
-            let light = (-3..=4)
-                .filter_map(|k| c.at(k).and_then(|i| self.img.rgba.get(i * 4..i * 4 + 3)))
-                .map(|p| (f64::from(p[0]) * 299.0 + f64::from(p[1]) * 587.0 + f64::from(p[2]) * 114.0) / 1000.0);
-            light.fold(f64::NEG_INFINITY, f64::max).clamp((black + 32.0).min(self.bw_tones[0]), self.bw_tones[0])
+            (-3..=4).filter_map(opaque_luma).fold(f64::NEG_INFINITY, f64::max).clamp((black + 32.0).min(self.bw_tones[0]), self.bw_tones[0])
         } else {
             self.bw_tones[0]
         };
-        let (ca, cb) = if bw {
-            let tone = |l: u16| [if l == 1 { black } else { white }; 3];
-            (tone(la), tone(lb))
+        let (ca, _cb, len2, d) = if alpha_border {
+            ([0.0; 3], [0.0; 3], 1.0, [0.0; 3])
         } else {
-            let (Some(ca), Some(cb)) = (self.own_color(la, c, 0), self.own_color(lb, c, 1)) else { return 0.0 };
-            (ca, cb)
+            let (ca, cb) = if bw {
+                let tone = |l: u16| [if l == 1 { black } else { white }; 3];
+                (tone(la), tone(lb))
+            } else {
+                let (Some(ca), Some(cb)) = (self.own_color(la, c, 0), self.own_color(lb, c, 1)) else { return 0.0 };
+                (ca, cb)
+            };
+            let d = [0, 1, 2].map(|k| cb[k] - ca[k]);
+            let len2: f64 = d.iter().map(|v| v * v).sum();
+            if len2 <= 0.0 {
+                return 0.0;
+            }
+            (ca, cb, len2, d)
         };
-        let d = [0, 1, 2].map(|k| cb[k] - ca[k]);
-        let len2: f64 = d.iter().map(|v| v * v).sum();
-        if len2 <= 0.0 {
-            return 0.0;
-        }
         let gray = self.params.mode == Mode::Grayscale;
         // How much of the inside tone (0 to 1) the pixel `k` steps out has; none off the image.
-        // Grayscale reads each pixel as the gray it traces it as.
-        let inside = |k: i32| {
+        // Grayscale reads each pixel as the gray it traces it as; borders against transparency
+        // read linear alpha coverage symmetrically from either side.
+        let inside = |k: i32| -> f64 {
+            if alpha_border {
+                let a = c.at(k).and_then(|i| self.img.rgba.get(i * 4 + 3)).map_or(0.0, |&v| f64::from(v) / 255.0);
+                return if ra == TRANSPARENT { 1.0 - a } else { a };
+            }
             let Some(&[r, g, b, a]) = c.at(k).and_then(|i| self.img.rgba.get(i * 4..i * 4 + 4)) else { return 0.0 };
             let p = if gray { [f64::from(super::quantize::luma([r, g, b, a])); 3] } else { [f64::from(r), f64::from(g), f64::from(b)] };
             let p = if bw { [(p[0] * 299.0 + p[1] * 587.0 + p[2] * 114.0) / 1000.0; 3] } else { p };
@@ -179,12 +200,12 @@ impl Layers<'_> {
             (n <= 3 && label(start + n * dir) == Some(other)).then_some(n)
         };
         let mut steep = 1.0;
+        let (a1, b1) = (1.0 - inside(0), inside(1));
         let mut shift = if let Some((middle, width)) = depth(-1, la, lb).and_then(|n| thin(0, -1, n, &inside)) {
             middle + width / 2.0
         } else if let Some((middle, width)) = depth(1, lb, la).and_then(|n| thin(1, 1, n, &|k| 1.0 - inside(k))) {
             middle - width / 2.0
         } else {
-            let (a1, b1) = (1.0 - inside(0), inside(1));
             let a2 = (label(-1) == Some(la)).then(|| (1.0 - inside(-1)).min(a1));
             let b2 = (label(2) == Some(lb)).then(|| inside(2).min(b1));
             // The edge's steepness per pixel: the square of the change over two pixels (1 for an
@@ -195,7 +216,7 @@ impl Layers<'_> {
             }
             b1 + b2.unwrap_or(0.0) - a1 - a2.unwrap_or(0.0)
         };
-        if bw {
+        if bw && (a1 > 1e-6 || b1 > 1e-6) {
             // The share of black at which a pixel turns black.
             let turn = ((white - f64::from(self.params.threshold)) / (white - black).max(1.0)).clamp(0.02, 0.98);
             shift += if la == 1 { 1.0 } else { -1.0 } * (0.5 - turn) / steep;

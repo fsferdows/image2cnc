@@ -233,7 +233,7 @@ fn choose_rare_groups(groups: &[Vec<usize>], used: &[(usize, [f64; 3], f64)], ce
             }
         }
         // A color lying between two others needs a solid inside, not just a thin blended rim.
-        if is_mix(mean, centers) && metrics.inner.get(group).is_none_or(|&count| count < RARE_ISLAND) {
+        if is_center_mix(mean, centers) && metrics.inner.get(group).is_none_or(|&count| count < RARE_ISLAND) {
             continue;
         }
         chosen.push((region, weight, mean, group));
@@ -463,9 +463,20 @@ pub(crate) fn kept_rare(colors: impl IntoIterator<Item = ([f64; 3], Option<[f64;
 /// A color, the rare color it traces as, and where the other color of its pair comes from.
 pub(crate) type TracedAsColor = ([f64; 3], [f64; 3], Option<usize>);
 
+/// Whether `c` (sRGB) lies between two of `centers`: within 12 levels across the middle
+/// (`0.12..=0.88`), or within 4 levels closer to either end (`0.01..=0.99`), where anti-aliasing
+/// produces near-endpoint fringes without a hue shift.
+fn is_center_mix(c: [f64; 3], centers: &[[f64; 3]]) -> bool {
+    is_mix_range(c, centers, 0.12, 0.88, 144.0) || is_mix_range(c, centers, 0.01, 0.99, 16.0)
+}
+
 /// Whether `c` (sRGB) lies between two of `centers`, as anti-aliasing mixes them: within 12 levels
 /// of the line between them, and at least an eighth of the way from each.
 fn is_mix(c: [f64; 3], centers: &[[f64; 3]]) -> bool {
+    is_mix_range(c, centers, 0.12, 0.88, 144.0)
+}
+
+fn is_mix_range(c: [f64; 3], centers: &[[f64; 3]], lo: f64, hi: f64, max_off2: f64) -> bool {
     centers.iter().enumerate().any(|(i, a)| {
         centers.iter().skip(i + 1).any(|b| {
             let d = [0, 1, 2].map(|k| b[k] - a[k]);
@@ -475,7 +486,7 @@ fn is_mix(c: [f64; 3], centers: &[[f64; 3]]) -> bool {
             }
             let t = (0..3).map(|k| (c[k] - a[k]) * d[k]).sum::<f64>() / len2;
             let off2: f64 = (0..3).map(|k| (c[k] - a[k] - t * d[k]).powi(2)).sum();
-            (0.12..=0.88).contains(&t) && off2 < 144.0
+            (lo..=hi).contains(&t) && off2 < max_off2
         })
     })
 }

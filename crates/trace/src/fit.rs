@@ -324,11 +324,12 @@ pub(crate) fn fit_loop(
     for piece in &pieces {
         let mut style = *style;
         if piece.hard {
-            // No anti-aliasing: the edge is only known to about half a pixel (as in Flat Logo mode).
-            style.tol *= 2.5;
+            // No anti-aliasing: smooth the 1 px pixel staircase and widen curve tolerance modestly
+            // so shapes with gentle curves do not lose accuracy or collapse large circles.
+            style.tol = (style.tol * 1.35).min(0.65).max(style.tol);
             style.line_tol *= 1.8;
             style.circle_tol *= 1.8;
-            style.sigma = 0.9;
+            style.sigma = style.sigma.max(0.9);
         }
         if piece.contour {
             style.sigma = CONTOUR_SIGMA;

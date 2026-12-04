@@ -221,13 +221,19 @@ pub(crate) fn outline(
         .collect();
     let junction = |c: usize| junctions[c].is_some();
     let first = (0..cracks).find(|&c| junction(c));
-    // A hard edge: nearly every crack of the piece moves by the same amount. (The middle of the
-    // two middle shifts, so that the piece is as hard read from its other side, shifts negated.)
-    let is_hard = |piece: &[f64]| {
-        let mut sorted = piece.to_vec();
+    // A hard edge: nearly every crack of the piece moves by the same amount, and if the piece has
+    // enough slanted/curved cracks (`step`, `stair`, or short runs), nearly every one of those does
+    // too (so shapes with long flat runs and anti-aliased corners are not taken for hard).
+    // (The middle of the two middle shifts, so that the piece is as hard read from its other side,
+    // shifts negated.)
+    let is_constant = |s: &[f64]| {
+        if s.is_empty() {
+            return true;
+        }
+        let mut sorted = s.to_vec();
         sorted.sort_by(f64::total_cmp);
         let median = (sorted[sorted.len() / 2] + sorted[(sorted.len() - 1) / 2]) / 2.0;
-        piece.iter().filter(|s| (*s - median).abs() > 0.03).count() * 4 < piece.len()
+        s.iter().filter(|v| (*v - median).abs() > 0.03).count() * 4 < s.len()
     };
 
     // Which way the loop turns at vertex `i`, and whether edge `i` is a step of a staircase: one
@@ -352,8 +358,25 @@ pub(crate) fn outline(
     while c < cracks {
         // The cracks of one piece: up to the next junction.
         let len = (1..cracks - c).find(|&k| junction((start + c + k) % cracks)).unwrap_or(cracks - c);
+        let in_piece_len = |k: usize, along_edge: usize, edge_len: usize| -> usize {
+            if first.is_none() {
+                return edge_len;
+            }
+            let start_k = k.saturating_sub(along_edge);
+            let end_k = (k + edge_len - along_edge).min(len);
+            end_k - start_k
+        };
         let own: Vec<f64> = (0..len).map(|k| shifts[(start + c + k) % cracks]).collect();
-        let hard = is_hard(&own);
+        let slanted: Vec<f64> = (0..len)
+            .filter_map(|k| {
+                let crack = (start + c + k) % cracks;
+                let e = edge_of[crack];
+                let edge_len = edges[e].len;
+                let along_edge = crack - edges[e].first;
+                (step[e] || stair[e] || in_piece_len(k, along_edge, edge_len) <= 2).then_some(shifts[crack])
+            })
+            .collect();
+        let hard = is_constant(&own) && (slanted.len() < 4 || is_constant(&slanted));
         let contour = low_contrast(&(0..len).map(|k| steps[(start + c + k) % cracks]).collect::<Vec<_>>());
         let mut pts = Vec::with_capacity(len + 2);
         for k in 0..len {
@@ -379,7 +402,12 @@ pub(crate) fn outline(
                     let shift = (0..e.len).map(|j| shifts[e.first + j]).sum::<f64>() / e.len as f64;
                     pts.push(at(i) + Vec2::new(f64::from(e.dir.0), f64::from(e.dir.1)) * (e.len as f64 / 2.0) + outward(e.dir) * shift);
                 }
-            } else if step[i] || !hard {
+            } else if step[i]
+                || !hard
+                || (in_piece_len(k, along_edge, e.len) >= 2
+                    && ((along_edge == 0 && (first.is_none() || k > 0) && (step[(i + n - 1) % n] || stair[(i + n - 1) % n]))
+                        || (along_edge + 1 == e.len && (first.is_none() || k + 1 < len) && (step[(i + 1) % n] || stair[(i + 1) % n]))))
+            {
                 pts.push(corner + Vec2::new(f64::from(e.dir.0), f64::from(e.dir.1)) * 0.5 + outward(e.dir) * shifts[crack]);
             }
         }
