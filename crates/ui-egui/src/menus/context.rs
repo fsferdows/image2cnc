@@ -82,7 +82,7 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if several {
             v.push(c("Group", "object.group"));
         }
-        if any(|k| matches!(k, NodeKind::Group { clip: false, .. })) {
+        if any(|k| matches!(k, NodeKind::Group { clip: false, .. })) || vectorcraft_engine::cmd::can_ungroup_trace(st) {
             v.push(c("Ungroup", "object.ungroup"));
         }
         let paths = any(|k| matches!(k, NodeKind::Path { .. }));

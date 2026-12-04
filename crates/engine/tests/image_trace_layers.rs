@@ -129,3 +129,99 @@ fn expand_layers_separates_components_preserves_art_and_allows_direct_selection(
     let err = s.execute("imageTrace.expand", &json!({"id": g.0, "layers": "bogus"})).unwrap_err().to_string();
     assert!(err.contains("layers must be"), "{err}");
 }
+
+#[test]
+fn ungroup_on_image_trace_group_creates_individual_component_layers() {
+    for auto_grouping in [false, true] {
+        let params = json!({"mode": "color", "palette": "limited", "colors": 4, "method": "abutting", "autoGrouping": auto_grouping});
+        let mut s = new_doc_with_art(120, 100, sample_art);
+        let g = NodeId(s.execute("imageTrace.make", &json!({"params": params})).unwrap()["id"].as_u64().unwrap());
+        let expected_pixels = render_pixels(&s, 120, 100);
+        let layer_id = s.doc().unwrap().doc.layers[0].id;
+
+        s.execute("object.ungroup", &json!({})).unwrap();
+        check_session(&s).unwrap();
+
+        let doc = &s.doc().unwrap().doc;
+        let mut images = 0;
+        let mut trace_groups = 0;
+        doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                images += 1;
+            }
+            if n.extras().trace.is_some() {
+                trace_groups += 1;
+            }
+        });
+        assert_eq!(images, 0, "autoGrouping={auto_grouping}: hidden source image dropped");
+        assert_eq!(trace_groups, 0, "autoGrouping={auto_grouping}: trace group unwrapped");
+
+        let children = doc.node(layer_id).unwrap().children().unwrap();
+        assert!(children.len() >= 4, "autoGrouping={auto_grouping}: got {} layers", children.len());
+        assert!(children.iter().all(|c| c.is_layer()), "each component becomes an individual layer");
+        assert!(
+            children
+                .iter()
+                .filter(|c| c.name.as_deref() != Some("Seam Fills"))
+                .all(|c| c.children().is_some_and(|ch| ch.len() == 1 && !ch[0].is_layer())),
+            "nested auto-groups flatten to individual component layers"
+        );
+        assert!(!s.doc().unwrap().selection.objects.is_empty());
+        assert!(
+            s.doc().unwrap().selection.objects.iter().all(|id| !doc.node(*id).unwrap().is_layer()),
+            "selection targets leaf paths, not layer containers"
+        );
+        assert_eq!(render_pixels(&s, 120, 100), expected_pixels, "autoGrouping={auto_grouping}: pixels preserved");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        check_session(&s).unwrap();
+        assert!(matches!(node(&s, g).kind, NodeKind::Group { .. }));
+    }
+}
+
+#[test]
+fn ungroup_inside_isolated_image_trace_creates_individual_layers() {
+    for auto_grouping in [false, true] {
+        let params = json!({"mode": "color", "palette": "limited", "colors": 4, "method": "abutting", "autoGrouping": auto_grouping});
+        let mut s = new_doc_with_art(120, 100, sample_art);
+        let g = NodeId(s.execute("imageTrace.make", &json!({"params": params})).unwrap()["id"].as_u64().unwrap());
+        let expected_pixels = render_pixels(&s, 120, 100);
+
+        s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        assert!(vectorcraft_engine::cmd::can_ungroup_trace(s.doc().unwrap()), "Ungroup enabled in trace isolation");
+        s.execute("object.ungroup", &json!({})).unwrap();
+        check_session(&s).unwrap();
+
+        let st = s.doc().unwrap();
+        assert_eq!(st.isolation, Some(g), "isolation remains active on promoted Image Trace layer");
+        let trace_layer = st.doc.node(g).unwrap();
+        assert!(trace_layer.is_layer() && trace_layer.name.as_deref() == Some("Image Trace"));
+        let sublayers = trace_layer.children().unwrap();
+        assert!(sublayers.len() >= 4, "expected >= 4 component sublayers, got {}", sublayers.len());
+        assert!(sublayers.iter().all(|c| c.is_layer()), "each ungrouped path sits in its own layer");
+        assert!(st.layers_open.contains(g), "parent trace layer opens in Layers panel");
+        let mut images = 0;
+        trace_layer.walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+        assert_eq!(images, 0, "hidden source image stripped cleanly");
+        assert_eq!(render_pixels(&s, 120, 100), expected_pixels);
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        check_session(&s).unwrap();
+        assert!(matches!(node(&s, g).kind, NodeKind::Group { .. }));
+    }
+}
+
+#[test]
+fn opening_raster_image_selects_it_for_immediate_trace() {
+    let img = image::RgbaImage::from_fn(40, 40, |x, y| image::Rgba(sample_art(x, y)));
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "sample.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.selection.objects.len(), 1, "opened raster image starts selected");
+    assert!(matches!(st.doc.node(st.selection.objects[0]).unwrap().kind, NodeKind::Image(_)));
+    let traced = s.execute("imageTrace.make", &json!({})).unwrap();
+    assert!(traced["paths"].as_u64().unwrap() >= 1);
+}

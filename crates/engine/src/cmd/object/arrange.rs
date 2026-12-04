@@ -114,8 +114,30 @@ pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     Ok(d.wrap(ids, |children| Node::group(gid, children))?)
 }
 
+pub(crate) fn unwrap_group_members(n: &Node) -> Option<Vec<Node>> {
+    let NodeKind::Group { children, clip } = &n.kind else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(children.len());
+    for (k, c) in children.iter().enumerate() {
+        let mut c = (**c).clone();
+        // The clipping path keeps its paint (none, unless painted after Make).
+        if *clip
+            && k == 0
+            && let NodeKind::Path { clipping, .. } = &mut c.kind
+        {
+            *clipping = false;
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
 pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
+    if crate::cmd::buildcmds::try_ungroup_trace(s, &ids)? {
+        return ok();
+    }
     // With no group selected, the document, the selection and the undo history stay as they are.
     let d = &s.doc()?.doc;
     if !ids.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. }))) {
@@ -125,25 +147,12 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
         let mut new_sel = vec![];
         let mut ungrouped = vec![];
         for id in &ids {
-            let Some(n) = d.node(*id) else { continue };
-            let NodeKind::Group { children, clip } = &n.kind else {
+            let Some(out) = d.node(*id).and_then(unwrap_group_members) else {
                 new_sel.push(*id);
                 continue;
             };
-            let mut out = Vec::with_capacity(children.len());
-            for (k, c) in children.iter().enumerate() {
-                let mut c = (**c).clone();
-                // The clipping path keeps its paint (none, unless painted after Make).
-                if *clip
-                    && k == 0
-                    && let NodeKind::Path { clipping, .. } = &mut c.kind
-                {
-                    *clipping = false;
-                }
-                // Each member keeps its own opacity; the group's opacity goes with the group.
-                new_sel.push(c.id);
-                out.push(c);
-            }
+            // Each member keeps its own opacity; the group's opacity goes with the group.
+            new_sel.extend(out.iter().map(|c| c.id));
             ungrouped.push((*id, out));
         }
         d.insert_beside(ungrouped, true)?;

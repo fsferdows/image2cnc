@@ -929,7 +929,7 @@ pub use buildcmds::{TracePreset, TracePresetChange};
 pub use buildcmds::{TRACE_PRESET_EXTS, TRACE_PRESET_FORMAT, TRACE_PRESET_MAX_BYTES};
 
 /// An Image Trace made off the UI thread, and what it traced (#3098).
-pub use buildcmds::{TraceRun, Traced, image_trace_target};
+pub use buildcmds::{TraceRun, Traced, can_ungroup_trace, image_trace_target};
 
 /// Retype's search of the installed fonts, made off the UI thread.
 pub use retype::{RetypeFound, RetypeRun, RetypeSearch};

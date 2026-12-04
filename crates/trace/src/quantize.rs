@@ -3,11 +3,15 @@
 
 use crate::{Mode, Palette, Raster, TraceParams, parallel_map};
 
+mod bridge;
+mod bw;
 mod cut_edge;
 mod denoise;
 mod palette;
 mod rare;
 
+pub(crate) use bridge::repair_thin_aa_bridges;
+pub(crate) use bw::bw_tone_field;
 use cut_edge::{choosing_pixels, compact, settled, settled_wide, settles_wide};
 pub(crate) use cut_edge::{continuous_tone, settle_cut_edges};
 pub use denoise::denoise;
@@ -51,22 +55,43 @@ pub fn quantize(img: &Raster, params: &TraceParams) -> Quantized {
 /// [`quantize`], and the palette colours that are rare but kept on purpose (see [`rare_colours`]):
 /// noise removal must not erase their regions.
 pub(crate) fn quantize_keeping(img: &Raster, params: &TraceParams) -> (Quantized, Vec<[u8; 3]>) {
+    let (q, rare, _) = quantize_keeping_bw(img, params);
+    (q, rare)
+}
+
+/// [`quantize_keeping`], plus any adaptive Black and White tone map computed for default `threshold`.
+pub(crate) fn quantize_keeping_bw(img: &Raster, params: &TraceParams) -> (Quantized, Vec<[u8; 3]>, Option<Vec<f32>>) {
     let px = img.rgba.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]);
     match params.mode {
         Mode::BlackAndWhite => {
             let t = params.threshold;
-            let labels = px
-                .map(|p| {
-                    if p[3] < 128 {
-                        TRANSPARENT
-                    } else if luma(p) < t {
-                        1
-                    } else {
-                        0
-                    }
-                })
-                .collect();
-            (Quantized { labels, palette: vec![[255, 255, 255], [0, 0, 0]] }, vec![])
+            let tone = bw_tone_field(img, params);
+            let labels = match &tone {
+                Some(tones) => px
+                    .zip(tones)
+                    .map(|(p, &v)| {
+                        if p[3] < 128 {
+                            TRANSPARENT
+                        } else if v < f32::from(t) {
+                            1
+                        } else {
+                            0
+                        }
+                    })
+                    .collect(),
+                None => px
+                    .map(|p| {
+                        if p[3] < 128 {
+                            TRANSPARENT
+                        } else if luma(p) < t {
+                            1
+                        } else {
+                            0
+                        }
+                    })
+                    .collect(),
+            };
+            (Quantized { labels, palette: vec![[255, 255, 255], [0, 0, 0]] }, vec![], tone)
         }
         Mode::Grayscale => {
             // The pixels that choose the grays: the opaque ones, except the semi-transparent ones
@@ -96,7 +121,7 @@ pub(crate) fn quantize_keeping(img: &Raster, params: &TraceParams) -> (Quantized
                 [g, g, g]
             });
             let q = merge_mixed(compact(labels, palette.collect()), img.width as usize, img.height as usize, &[], Alike::Rgb);
-            (if settles_wide(params) { settled_wide(q, img, &own, true) } else { settled(q, img, &own) }, vec![])
+            (if settles_wide(params) { settled_wide(q, img, &own, true) } else { settled(q, img, &own) }, vec![], None)
         }
         // Logo mode traces without quantising; asked directly, it quantises like Color.
         Mode::Color | Mode::Logo => {
@@ -201,7 +226,7 @@ pub(crate) fn quantize_keeping(img: &Raster, params: &TraceParams) -> (Quantized
             let wide = settles_wide(params) || (params.palette == Palette::Automatic && !continuous_tone(img) && q.palette.len() <= 16);
             let q = if wide { settled_wide(q, img, &own, false) } else { settled(q, img, &own) };
             rare.retain(|c| q.palette.contains(c));
-            (q, rare)
+            (q, rare, None)
         }
     }
 }

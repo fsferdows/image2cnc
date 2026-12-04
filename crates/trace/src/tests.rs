@@ -4426,3 +4426,73 @@ fn auto_color_ignores_anti_aliased_shoulder_fringe_colors() {
     assert_eq!(res.palette.len(), 2, "unexpected fringe colors in Auto Color palette: {:?}", res.palette);
     assert!(res.palette.iter().all(|c| c[0] <= 15 || c[0] >= 245), "expected only black and white entries, got {:?}", res.palette);
 }
+
+#[test]
+fn thin_anti_aliased_curved_stroke_stays_one_continuous_outline() {
+    let aa_star = Raster::from_fn(200, 200, |x, y| {
+        let mut inside = 0u32;
+        for sy in 0..4 {
+            for sx in 0..4 {
+                let fx = f64::from(x) + (f64::from(sx) + 0.5) / 4.0 - 100.0;
+                let fy = f64::from(y) + (f64::from(sy) + 0.5) / 4.0 - 100.0;
+                let r = 55.0 + 18.0 * (5.0 * fy.atan2(fx)).cos();
+                if (fx.hypot(fy) - r).abs() <= 1.25 {
+                    inside += 1;
+                }
+            }
+        }
+        let v = (255.0 - 255.0 * f64::from(inside) / 16.0).round() as u8;
+        [v, v, v, 255]
+    });
+    for pname in ["Default", "Black and White Logo", "Auto Color", "Line Art", "Outline"] {
+        let mut p = preset(pname).unwrap();
+        p.ignore_white = true;
+        let res = trace(&aa_star, &p);
+        assert_eq!(res.paths.len(), 1, "{pname} broke thin AA stroke into {} paths", res.paths.len());
+    }
+}
+
+#[test]
+fn default_bw_captures_bright_chromatic_shapes_and_low_contrast_and_shaded_scans() {
+    // 1. Bright yellow, cyan, and red shapes on white background must all trace in Default.
+    let color_logo = Raster::from_fn(200, 200, |x, y| {
+        let d1 = ((f64::from(x) - 60.0).powi(2) + (f64::from(y) - 60.0).powi(2)).sqrt();
+        let d2 = ((f64::from(x) - 140.0).powi(2) + (f64::from(y) - 60.0).powi(2)).sqrt();
+        if d1 < 35.0 {
+            [255, 225, 20, 255]
+        } else if d2 < 35.0 {
+            [0, 200, 225, 255]
+        } else if (40..160).contains(&x) && (120..170).contains(&y) {
+            [210, 40, 40, 255]
+        } else {
+            WHITE
+        }
+    });
+    let res = trace(&color_logo, &TraceParams { ignore_white: true, ..preset("Default").unwrap() });
+    assert_eq!(res.paths.len(), 3, "expected all 3 colored shapes, got {}", res.paths.len());
+
+    // 2. Low-contrast gray ink [145] on cream paper [238, 235, 228] must trace at default threshold.
+    let low_contrast = Raster::from_fn(200, 200, |x, y| {
+        let d = (f64::from(x) - 100.0).hypot(f64::from(y) - 100.0);
+        if (d - 60.0).abs() < 3.0 || ((30..170).contains(&x) && (100..=101).contains(&y)) {
+            [145, 145, 145, 255]
+        } else {
+            [238, 235, 228, 255]
+        }
+    });
+    let res_lc = trace(&low_contrast, &preset("Black and White Logo").unwrap());
+    assert_eq!(res_lc.paths.len(), 1, "low-contrast scan produced {} paths", res_lc.paths.len());
+    assert!(net_area(&res_lc.paths[0].path).abs() > 2000.0);
+
+    // 3. Unevenly lit scan (240 left -> 120 right): full ring traces without shadow blob.
+    let shaded = Raster::from_fn(200, 200, |x, y| {
+        let bg = 240.0 - (f64::from(x) / 200.0) * 120.0;
+        let d = (f64::from(x) - 100.0).hypot(f64::from(y) - 100.0);
+        let v = if (d - 55.0).abs() < 4.0 { (bg - 75.0).max(0.0) } else { bg }.round() as u8;
+        [v, v, v, 255]
+    });
+    let res_sh = trace(&shaded, &preset("Black and White Logo").unwrap());
+    assert_eq!(res_sh.paths.len(), 1, "shaded scan produced {} paths", res_sh.paths.len());
+    let area = net_area(&res_sh.paths[0].path).abs();
+    assert!((2400.0..3200.0).contains(&area), "unexpected shaded ring area {area}");
+}

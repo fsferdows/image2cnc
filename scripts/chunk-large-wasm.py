@@ -34,10 +34,31 @@ def build_loader_script(manifests: list[dict[str, object]]) -> str:
     return byName.get(base) || null;
   }}
 
+  function updateProgress(loadedBytes, totalBytes, label) {{
+    const statusEl = document.getElementById("vectorcraft_loading_status");
+    const barEl = document.getElementById("vectorcraft_loading_bar");
+    const pctEl = document.getElementById("vectorcraft_loading_pct");
+    if (statusEl && label) statusEl.textContent = label;
+    if (barEl && totalBytes > 0) {{
+      const pct = Math.min(100, Math.max(0, Math.round((loadedBytes / totalBytes) * 100)));
+      barEl.classList.add("determinate");
+      barEl.style.width = pct + "%";
+      if (pctEl) {{
+        const doneMb = (loadedBytes / (1024 * 1024)).toFixed(1);
+        const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+        pctEl.textContent = doneMb + " / " + totalMb + " MB (" + pct + "%)";
+      }}
+    }}
+  }}
+
   async function fetchChunkedWasm(manifest, rawUrl) {{
     const clean = rawUrl.split("?")[0].split("#")[0];
     const prefix = clean.includes("/") ? clean.substring(0, clean.lastIndexOf("/") + 1) : "./";
     const chunkFetches = manifest.parts.map((part) => origFetch(prefix + part));
+    const totalBytes = manifest.totalBytes || 0;
+    let loadedBytes = 0;
+    let lastUiBytes = 0;
+    updateProgress(0, totalBytes, "Downloading Image2cnc engine…");
 
     const stream = new ReadableStream({{
       async start(controller) {{
@@ -51,11 +72,18 @@ def build_loader_script(manifests: list[dict[str, object]]) -> str:
             while (true) {{
               const step = await reader.read();
               if (step.done) break;
+              loadedBytes += step.value.byteLength;
+              if (loadedBytes - lastUiBytes >= 131072 || loadedBytes >= totalBytes) {{
+                lastUiBytes = loadedBytes;
+                updateProgress(loadedBytes, totalBytes, "Downloading Image2cnc engine…");
+              }}
               controller.enqueue(step.value);
             }}
           }}
+          updateProgress(totalBytes, totalBytes, "Starting Image2cnc workspace…");
           controller.close();
         }} catch (err) {{
+          updateProgress(loadedBytes, totalBytes, "Failed to download Image2cnc engine: " + (err && err.message ? err.message : err));
           controller.error(err);
         }}
       }},

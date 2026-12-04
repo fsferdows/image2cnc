@@ -1034,6 +1034,16 @@ fn open_loaded(
     if policy_changed {
         st.mark_unsaved();
     }
+    if (format.raster || format.id == "pcraft")
+        && let Some(only) = st
+            .doc
+            .layers
+            .first()
+            .filter(|_| st.doc.layers.len() == 1)
+            .and_then(|l| l.children().filter(|c| c.len() == 1).map(|c| &c[0]))
+    {
+        st.selection.set([only.id]);
+    }
     if let Some(pdf) = native_pdf_compatible {
         st.save_options.insert("pdfCompatible".into(), json!(pdf));
     }

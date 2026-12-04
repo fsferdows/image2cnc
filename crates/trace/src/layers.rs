@@ -4,9 +4,7 @@ use std::sync::{Arc, Mutex};
 use super::params::{Method, Mode, TraceParams};
 use super::pipeline::TracedPath;
 #[cfg(test)]
-use super::pipeline::{bw_tones, left_out};
-#[cfg(test)]
-use super::quantize;
+use super::pipeline::left_out;
 use super::raster::{Raster, TraceError};
 use super::{
     AtomicUsize, Crack, Loop, Ordering, PathData, Quantized, TRANSPARENT, TracedGradient, TracedShape, centerline, contour, fit, logo, shapes,
@@ -31,6 +29,8 @@ pub(crate) struct Layers<'a> {
     pub(crate) gradients: &'a [Option<TracedGradient>],
     /// Black and White: the luminance of white and of black (see `bw_tones`).
     pub(crate) bw_tones: [f64; 2],
+    /// Optional remapped B&W tone field matching `quantize`'s adaptive classification.
+    pub(crate) bw_tone: Option<&'a [f32]>,
     /// How outlines and centre lines are fitted.
     pub(crate) style: logo::Style,
     pub(crate) w: usize,
@@ -135,11 +135,16 @@ impl Layers<'_> {
         // lightest opaque pixel within a few pixels of the crack (the paper as it is here: a
         // scan's paper is darker in one corner than in another, and read against the image's
         // lightest white it would count as part ink).
+        let bw_pixel_tone = |i: usize, p: &[u8]| {
+            self.bw_tone
+                .and_then(|t| t.get(i).copied())
+                .map_or_else(|| (f64::from(p[0]) * 299.0 + f64::from(p[1]) * 587.0 + f64::from(p[2]) * 114.0) / 1000.0, f64::from)
+        };
         let opaque_luma = |k: i32| {
             c.at(k)
-                .and_then(|i| self.img.rgba.get(i * 4..i * 4 + 4))
-                .filter(|p| p[3] >= 128)
-                .map(|p| (f64::from(p[0]) * 299.0 + f64::from(p[1]) * 587.0 + f64::from(p[2]) * 114.0) / 1000.0)
+                .and_then(|i| self.img.rgba.get(i * 4..i * 4 + 4).map(|p| (i, p)))
+                .filter(|(_, p)| p[3] >= 128)
+                .map(|(i, p)| bw_pixel_tone(i, p))
         };
         let black = if bw { (-3..=4).filter_map(opaque_luma).fold(f64::INFINITY, f64::min).min(self.bw_tones[1]) } else { self.bw_tones[1] };
         let white = if bw {
@@ -173,9 +178,9 @@ impl Layers<'_> {
                 let a = c.at(k).and_then(|i| self.img.rgba.get(i * 4 + 3)).map_or(0.0, |&v| f64::from(v) / 255.0);
                 return if ra == TRANSPARENT { 1.0 - a } else { a };
             }
-            let Some(&[r, g, b, a]) = c.at(k).and_then(|i| self.img.rgba.get(i * 4..i * 4 + 4)) else { return 0.0 };
+            let Some((i, [r, g, b, a])) = c.at(k).and_then(|i| self.img.rgba.get(i * 4..i * 4 + 4).and_then(|s| Some((i, <[u8; 4]>::try_from(s).ok()?)))) else { return 0.0 };
             let p = if gray { [f64::from(super::quantize::luma([r, g, b, a])); 3] } else { [f64::from(r), f64::from(g), f64::from(b)] };
-            let p = if bw { [(p[0] * 299.0 + p[1] * 587.0 + p[2] * 114.0) / 1000.0; 3] } else { p };
+            let p = if bw { [bw_pixel_tone(i, &[r, g, b, a]); 3] } else { p };
             1.0 - ((0..3).map(|k| (p[k] - ca[k]) * d[k]).sum::<f64>() / len2).clamp(0.0, 1.0)
         };
         // The edge from a thin run of `n` pixels starting at pixel `from` and going `dir`, by the
@@ -1025,7 +1030,8 @@ impl Layers<'_> {
 #[cfg(test)]
 pub(crate) fn shift_probe(img: &Raster, params: &TraceParams) -> Vec<[f64; 4]> {
     let (w, h) = (img.width as usize, img.height as usize);
-    let mut q = quantize(img, params);
+    let (mut q, _, bw_tone) = super::quantize::quantize_keeping_bw(img, params);
+    super::quantize::repair_thin_aa_bridges(&mut q.labels, &q.palette, img, params, bw_tone.as_deref());
     let labs = super::quantize::palette_labs(&q.palette);
     let source =
         super::quantize::Source { labs: &labs, rgba: &img.rgba, blended: &[], gray: matches!(params.mode, Mode::Grayscale | Mode::BlackAndWhite) };
@@ -1042,7 +1048,8 @@ pub(crate) fn shift_probe(img: &Raster, params: &TraceParams) -> Vec<[f64; 4]> {
         left_out: left_out(&q.palette, params, None, &[]),
         boxes: vec![None; n],
         gradients: &gradients,
-        bw_tones: bw_tones(img, &q),
+        bw_tones: super::pipeline::bw_tones_with(img, &q, bw_tone.as_deref()),
+        bw_tone: bw_tone.as_deref(),
         style: params.outline_style(),
         w,
         h,
@@ -1449,6 +1456,7 @@ mod tests {
             boxes: vec![None; n],
             gradients: &gradients,
             bw_tones: [255.0, 0.0],
+            bw_tone: None,
             style: params.outline_style(),
             w,
             h,

@@ -1,10 +1,10 @@
 //! Craft-fonts faces served beside the wasm (`fonts/<sha16>/…`, copied by
-//! `cargo xtask web-fonts`) instead of embedded: [`load_startup_fonts`] fetches the `startup`
-//! ones before the app starts and [`spawn_background_fonts`] the `background` ones once it runs,
-//! both into the document font database. The interface's own faces are fetched by the font stack
-//! through [`BrowserFetcher`]. The browser checks each file against its SHA-256 (Subresource
-//! Integrity). A face that fails is logged and skipped: the app runs without it. With `WEB_FONTS`
-//! empty (built without craft-fonts) these do nothing.
+//! `cargo xtask web-fonts`) instead of embedded: [`spawn_background_fonts`] fetches the `startup`
+//! faces first and then the `background` faces concurrently into the document font database once
+//! the runner starts, without blocking frame 1 on font downloads. The interface's own faces are
+//! fetched by the font stack through [`BrowserFetcher`]. The browser checks each file against its
+//! SHA-256 (Subresource Integrity). A face that fails is logged and skipped: the app runs without it.
+//! With `WEB_FONTS` empty (built without craft-fonts) these do nothing.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -15,7 +15,7 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::JsFuture;
 
-/// Per startup face: the page shows its loading text meanwhile.
+/// Per startup face.
 const STARTUP_TIMEOUT_MS: i32 = 20_000;
 /// Per background face.
 const BACKGROUND_TIMEOUT_MS: i32 = 120_000;
@@ -48,25 +48,16 @@ impl FontFetcher for BrowserFetcher {
     }
 }
 
-/// Fetch and register the `startup` faces (one after the other). Returns how many loaded.
-pub async fn load_startup_fonts() -> usize {
-    let mut loaded = 0;
-    for f in WEB_FONTS.iter().filter(|f| f.startup && !f.demand) {
-        if load(f, STARTUP_TIMEOUT_MS).await {
-            loaded += 1;
-        }
-    }
-    loaded
-}
-
-/// Fetch and register the `background` faces, [`BACKGROUND_PARALLEL`] at a time, asking `ctx` for
-/// a frame after each so the font menus and the canvas pick it up. Only the first call fetches
-/// anything.
+/// Fetch and register the non-demand web fonts (`startup` faces first, then `background` faces),
+/// [`BACKGROUND_PARALLEL`] at a time, asking `ctx` for a frame after each so the font menus and the
+/// canvas pick it up. Only the first call fetches anything.
 pub fn spawn_background_fonts(ctx: egui::Context) {
     if BACKGROUND_STARTED.with(|s| s.replace(true)) {
         return;
     }
-    let queue: Rc<Vec<&'static WebFont>> = Rc::new(WEB_FONTS.iter().filter(|f| !f.startup && !f.demand).collect());
+    let mut ordered: Vec<&'static WebFont> = WEB_FONTS.iter().filter(|f| f.startup && !f.demand).collect();
+    ordered.extend(WEB_FONTS.iter().filter(|f| !f.startup && !f.demand));
+    let queue: Rc<Vec<&'static WebFont>> = Rc::new(ordered);
     let next = Rc::new(Cell::new(0usize));
     for _ in 0..BACKGROUND_PARALLEL.min(queue.len()) {
         let (queue, next, ctx) = (queue.clone(), next.clone(), ctx.clone());
@@ -75,7 +66,8 @@ pub fn spawn_background_fonts(ctx: egui::Context) {
                 let i = next.get();
                 next.set(i + 1);
                 let Some(f) = queue.get(i) else { break };
-                if load(f, BACKGROUND_TIMEOUT_MS).await {
+                let timeout = if f.startup { STARTUP_TIMEOUT_MS } else { BACKGROUND_TIMEOUT_MS };
+                if load(f, timeout).await {
                     ctx.request_repaint();
                 }
             }

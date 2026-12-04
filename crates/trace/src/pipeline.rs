@@ -247,7 +247,7 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
         }
         rest
     });
-    let (mut q, rare) = quantize::quantize_keeping(without.as_ref().unwrap_or(img), params);
+    let (mut q, rare, bw_tone) = quantize::quantize_keeping_bw(without.as_ref().unwrap_or(img), params);
     go_on()?;
     // The semi-transparent edge of a cut-out image traces as the color beside it.
     let blended = if matches!(params.mode, Mode::Color | Mode::Grayscale) {
@@ -270,6 +270,8 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
         gradients.extend(found.into_iter().map(Some));
     }
     drop(grays);
+    // Keep thin anti-aliased strokes continuous across 8-connected diagonals and subpixel pinches before denoising.
+    quantize::repair_thin_aa_bridges(&mut q.labels, &q.palette, img, params, bw_tone.as_deref());
     // Noise clears specks, not the regions of a rare colour Automatic kept on purpose.
     let keep: Vec<bool> = q.palette.iter().map(|c| rare.contains(c)).collect();
     // A speck far from the color around it joins the color beside it nearest its own pixels.
@@ -346,7 +348,8 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
         left_out,
         boxes,
         gradients: &gradients,
-        bw_tones: bw_tones(img, &q),
+        bw_tones: bw_tones_with(img, &q, bw_tone.as_deref()),
+        bw_tone: bw_tone.as_deref(),
         style: params.outline_style(),
         w,
         h,
@@ -414,11 +417,15 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
 /// scanned, most black pixels are part paper, their mean is a gray, and read against it the middle
 /// of every line would count as more than all ink, now more and now less as the line crosses the
 /// pixel rows, which put a ripple on its edges.
-pub(crate) fn bw_tones(img: &Raster, q: &Quantized) -> [f64; 2] {
+pub(crate) fn bw_tones_with(img: &Raster, q: &Quantized, bw_tone: Option<&[f32]>) -> [f64; 2] {
     let mut hist = [[0u64; 256]; 2];
-    for (p, &l) in img.rgba.as_chunks::<4>().0.iter().zip(&q.labels) {
+    for (i, (p, &l)) in img.rgba.as_chunks::<4>().0.iter().zip(&q.labels).enumerate() {
         if let Some(h) = hist.get_mut(l as usize) {
-            h[((u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114 + 500) / 1000).min(255) as usize] += 1;
+            let bin = match bw_tone.and_then(|t| t.get(i).copied()) {
+                Some(v) => v.round().clamp(0.0, 255.0) as usize,
+                None => ((u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114 + 500) / 1000).min(255) as usize,
+            };
+            h[bin] += 1;
         }
     }
     // The luminance a share `at` of the side's pixels are darker than.

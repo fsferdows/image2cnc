@@ -310,6 +310,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             }
         } else if is_trace {
             items.push((tl!("Expand"), "maximize-2", "imageTrace.expand", json!({"layers": true})));
+            items.push((tl!("Ungroup"), "ungroup", "object.ungroup", none()));
         } else if is_clip_group {
             items.push((tl!("Edit Clipping Path"), "dc-direct", "object.clippingMask.editMask", none()));
             items.push((tl!("Release Clipping Mask"), "ungroup", "object.clippingMask.release", none()));
@@ -363,6 +364,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             items.push(edit_path());
             items.push((tl!("Offset Path"), "square-dashed", "object.path.offsetPath", none()));
             items.push((tl!("Simplify"), "spline", "object.path.simplify", none()));
+        }
+        if !is_trace && !is_group && vectorcraft_engine::cmd::can_ungroup_trace(st) {
+            items.push((tl!("Ungroup"), "ungroup", "object.ungroup", none()));
         }
         items.push((tl!("Duplicate"), "copy", "edit.duplicate", none()));
     }

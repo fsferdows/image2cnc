@@ -86,9 +86,6 @@ pub fn start() {
     wasm_bindgen_futures::spawn_local(async move {
         // Before the first frame, which looks for copies a crash left behind.
         let locks = WebLocks::start(RECOVERY_PREFIX).await;
-        // Fallback fonts the first frame needs (Noto Sans Arabic), fetched while the loading text
-        // shows; the rest load in the background once the app runs.
-        crate::fonts::load_startup_fonts().await;
         let host = Host {
             runner: eframe::WebRunner::new(),
             inbox: OpenInboxes::default(),
@@ -177,7 +174,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                     }
                 };
                 app.adopt_context(ctx);
-                Ok(Box::new(WebShell { app: Some(app), host, canvas: page, loss }))
+                Ok(Box::new(WebShell { app: Some(app), host, canvas: page, loss, loading_cleared: false }))
             }),
         )
         .await;
@@ -219,7 +216,7 @@ fn detect_language() {
         tags.extend(navigator.language());
     }
     i18n::set_system_locales(tags.as_slice());
-    if let Some(el) = element(LOADING_ID) {
+    if let Some(el) = element("vectorcraft_loading_status").or_else(|| element(LOADING_ID)) {
         el.set_text_content(Some(i18n::message(i18n::system_lang(), "Loading Image2cnc…").as_str()));
     }
 }
@@ -393,6 +390,7 @@ struct WebShell {
     host: Host,
     canvas: web_sys::HtmlCanvasElement,
     loss: GraphicsLoss,
+    loading_cleared: bool,
 }
 
 impl WebShell {
@@ -474,6 +472,12 @@ impl eframe::App for WebShell {
                 }
             }
             app.ui(ui);
+        }
+        if !self.loading_cleared {
+            self.loading_cleared = true;
+            if let Some(el) = element(LOADING_ID) {
+                el.remove();
+            }
         }
     }
 }

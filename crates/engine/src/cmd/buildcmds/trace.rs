@@ -601,7 +601,7 @@ impl ExpandLayers {
 }
 
 /// Most component sublayers built directly before falling back to paint-order color sublayers.
-const MAX_DIRECT_COMPONENT_LAYERS: usize = 2000;
+const MAX_DIRECT_COMPONENT_LAYERS: usize = 50_000;
 
 /// The `layers` param of an Expand or Make and Expand (`None` when omitted or false).
 fn layers_param(cmd: &str, p: &Value) -> Result<ExpandLayers> {
@@ -769,6 +769,207 @@ fn open_layer_rows(s: &mut Session, open: &[NodeId]) -> Result<()> {
         st.layers_open.set(*id, true);
     }
     Ok(())
+}
+
+fn is_trace_layer(n: &Node) -> bool {
+    n.is_layer() && n.name.as_deref() == Some(TRACE_NAME)
+}
+
+fn is_trace_container(n: &Node) -> bool {
+    is_trace_group(n) || is_trace_layer(n)
+}
+
+fn parent_accepts_layers(d: &Document, id: NodeId) -> bool {
+    d.parent_of(id).is_none_or(|p| d.node(p).is_some_and(Node::is_layer))
+}
+
+fn has_trace_ancestor(d: &Document, id: NodeId) -> bool {
+    d.ancestry(id).is_some_and(|a| a.into_iter().any(|aid| d.node(aid).is_some_and(is_trace_container)))
+}
+
+fn trace_iso_root(st: &crate::DocState) -> Option<NodeId> {
+    let iso = crate::cmd::ordinary_isolation(st)?;
+    let d = &st.doc;
+    (d.node(iso).is_some_and(is_trace_container) || has_trace_ancestor(d, iso)).then_some(iso)
+}
+
+fn collect_flat_trace_items(node: Arc<Node>, out: &mut Vec<Arc<Node>>) {
+    if matches!(node.kind, NodeKind::Image(_)) {
+        return;
+    }
+    if is_seam_fills(&node) {
+        out.push(node);
+        return;
+    }
+    let expandable_group = matches!(node.kind, NodeKind::Group { clip: false, .. })
+        && !vectorcraft_render::effects::has_pathfinder(&node)
+        && node.appearance.effects.is_empty();
+    if expandable_group || node.is_layer() {
+        if let Some(children) = node.children() {
+            for child in children {
+                collect_flat_trace_items(child.clone(), out);
+            }
+        }
+        return;
+    }
+    out.push(node);
+}
+
+fn items_to_flat_component_layers(d: &mut Document, state: &mut LayerExpandState, items: Vec<Arc<Node>>) -> Vec<Node> {
+    let mut leaves = Vec::new();
+    for item in items {
+        collect_flat_trace_items(item, &mut leaves);
+    }
+    leaves
+        .into_iter()
+        .map(|leaf| {
+            let layer = if is_seam_fills(&leaf) {
+                wrap_in_layer(d, &mut state.layers, SEAM_FILLS_NAME, leaf)
+            } else {
+                let name = component_layer_name(&leaf, &mut state.idx);
+                state.leaves.push(leaf.id);
+                wrap_in_layer(d, &mut state.layers, &name, leaf)
+            };
+            Arc::try_unwrap(layer).unwrap_or_else(|a| (*a).clone())
+        })
+        .collect()
+}
+
+fn needs_trace_layer_unwrap(d: &Document, iso: Option<NodeId>, id: NodeId) -> bool {
+    let Some(n) = d.node(id) else { return false };
+    if is_trace_group(n) && iso != Some(id) && parent_accepts_layers(d, id) {
+        return true;
+    }
+    let in_iso = iso.is_some_and(|i| id != i && (d.node(i).is_some_and(is_trace_container) || has_trace_ancestor(d, i)));
+    let in_trace_layer = !in_iso && has_trace_ancestor(d, id);
+    if !(in_iso || in_trace_layer) {
+        return false;
+    }
+    let parent_ok = parent_accepts_layers(d, id)
+        || iso.is_some_and(|i| d.parent_of(id) == Some(i) && d.node(i).is_some_and(is_trace_group) && parent_accepts_layers(d, i));
+    if !parent_ok {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Group { .. } => {
+            if !is_seam_fills(n) {
+                true
+            } else {
+                !d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| {
+                    p.is_layer() && p.name.as_deref() == Some(SEAM_FILLS_NAME) && p.children().is_some_and(|c| c.len() == 1)
+                })
+            }
+        }
+        NodeKind::Layer { children, .. } => {
+            !is_seam_fills(n)
+                && (children.iter().any(|c| c.is_layer() || matches!(c.kind, NodeKind::Group { .. } | NodeKind::Image(_))) || children.len() > 1)
+        }
+        NodeKind::Image(_) => false,
+        _ => {
+            let Some(pid) = d.parent_of(id) else { return false };
+            let Some(parent) = d.node(pid) else { return false };
+            if is_seam_fills(parent) {
+                return false;
+            }
+            is_trace_container(parent) || (parent.is_layer() && parent.children().is_some_and(|c| c.len() > 1))
+        }
+    }
+}
+
+/// Whether `object.ungroup` can split selected traced paths or containers into individual layers.
+pub fn can_ungroup_trace(st: &crate::DocState) -> bool {
+    if st.selection.symbol_part.is_some() {
+        return false;
+    }
+    let iso = trace_iso_root(st);
+    let sel_ids = st.selection.in_paint_order(&st.doc);
+    let raw = match crate::cmd::ordinary_isolation(st) {
+        Some(root) => sel_ids.into_iter().filter(|id| crate::cmd::inside_isolation(&st.doc, root, *id)).collect(),
+        None => sel_ids,
+    };
+    let ids = crate::cmd::edit::roots_of(&st.doc, raw);
+    !ids.is_empty() && ids.iter().any(|id| needs_trace_layer_unwrap(&st.doc, iso, *id))
+}
+
+fn promote_isolated_trace_group(d: &mut Document, state: &mut LayerExpandState, iso_id: NodeId) -> Result<()> {
+    let orig = d.node(iso_id).cloned().ok_or(EngineError::NoNode(iso_id))?;
+    let mut kept = orig.children().cloned().unwrap_or_default();
+    kept.retain(|c| !matches!(c.kind, NodeKind::Image(_)));
+    let color = state.layers.next_color();
+    let mut layer = group_node_to_layer(orig, color, Some(TRACE_NAME.into()), vec![]);
+    state.layers.add(&layer);
+    if let Some(ch) = layer.children_mut() {
+        *ch = kept;
+    }
+    if let Some(slot) = d.node_mut(iso_id) {
+        *slot = layer;
+    }
+    if let Some(anc) = d.ancestry(iso_id) {
+        state.open.extend(anc);
+    }
+    state.open.push(iso_id);
+    Ok(())
+}
+
+fn ungroup_one_trace_target(
+    d: &mut Document,
+    state: &mut LayerExpandState,
+    trace_iso: Option<NodeId>,
+    id: NodeId,
+    new_sel: &mut Vec<NodeId>,
+) -> Option<(NodeId, Vec<Node>)> {
+    if needs_trace_layer_unwrap(d, trace_iso, id) {
+        let orig = d.node(id).cloned()?;
+        let items = if is_trace_group(&orig) { orig.children().cloned().unwrap_or_default() } else { vec![Arc::new(orig)] };
+        if let Some(anc) = d.ancestry(id) {
+            state.open.extend(anc);
+        }
+        let start = state.leaves.len();
+        let layers = items_to_flat_component_layers(d, state, items);
+        new_sel.extend(state.leaves[start..].iter().copied());
+        return Some((id, layers));
+    }
+    let Some(out) = d.node(id).and_then(crate::cmd::object::unwrap_group_members) else {
+        new_sel.push(id);
+        return None;
+    };
+    new_sel.extend(out.iter().map(|c| c.id));
+    Some((id, out))
+}
+
+/// Ungroup selected Image Trace groups, isolated trace sub-groups, or bare traced paths into
+/// individual per-component layers, returning `Ok(true)` if handled.
+pub(crate) fn try_ungroup_trace(s: &mut Session, ids: &[NodeId]) -> Result<bool> {
+    let (trace_iso, any) = {
+        let st = s.doc()?;
+        let iso = trace_iso_root(st);
+        let any = ids.iter().any(|id| needs_trace_layer_unwrap(&st.doc, iso, *id));
+        (iso, any)
+    };
+    if !any {
+        return Ok(false);
+    }
+    let open_layers = s.edit("Ungroup", |d, sel| {
+        let mut state = LayerExpandState::new(d);
+        if let Some(iso_id) = trace_iso
+            && d.node(iso_id).is_some_and(|n| is_trace_group(n) && !ids.contains(&iso_id))
+            && parent_accepts_layers(d, iso_id)
+        {
+            promote_isolated_trace_group(d, &mut state, iso_id)?;
+        }
+        let mut ungrouped = Vec::new();
+        let mut new_sel = Vec::new();
+        for &id in ids {
+            if let Some(entry) = ungroup_one_trace_target(d, &mut state, trace_iso, id, &mut new_sel) {
+                ungrouped.push(entry);
+            }
+        }
+        d.insert_beside(ungrouped, true)?;
+        sel.set(new_sel);
+        Ok(state.open)
+    })?;
+    open_layer_rows(s, &open_layers)?;
+    Ok(true)
 }
 
 /// Expand by color: an expanded trace's `items` (bottom-most first) in a group for each paint, a

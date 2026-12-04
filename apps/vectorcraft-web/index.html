@@ -31,13 +31,136 @@
       width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
       height: calc(100% - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
       display: block; touch-action: none; }
-    #vectorcraft_loading { position: absolute; inset: 0; padding: 24px; box-sizing: border-box; text-align: center;
-      display: none; flex-direction: column; align-items: center; justify-content: center;
-      color: #b8b8b8; font: 14px/1.5 system-ui, sans-serif; pointer-events: none; }
+    #vectorcraft_loading {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      background: #262626; color: #cfcfcf; font: 12px/1.4 system-ui, -apple-system, sans-serif;
+      pointer-events: none; z-index: 10;
+    }
+    #vectorcraft_loading > p { margin: 4px 0; color: #e2e2e2; font-size: 14px; }
+    .vc-top {
+      height: 28px; padding: 0 12px; display: flex; align-items: center; gap: 14px;
+      background: #323232; border-bottom: 1px solid #1a1a1a; font-size: 12px;
+    }
+    .vc-brand { display: flex; align-items: center; gap: 6px; font-weight: 600; color: #f0f0f0; }
+    .vc-brand-mark {
+      width: 16px; height: 16px; border-radius: 3px; background: #2c6be0; color: #fff;
+      display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700;
+    }
+    .vc-menus { display: flex; gap: 12px; color: #a8a8a8; }
+    .vc-spacer { flex: 1; }
+    .vc-pill {
+      padding: 2px 8px; border-radius: 4px; background: #262626; border: 1px solid #3f3f3f;
+      color: #bdbdbd; font-size: 11px;
+    }
+    .vc-ctrl {
+      height: 30px; padding: 0 12px; display: flex; align-items: center; gap: 10px;
+      background: #2c2c2c; border-bottom: 1px solid #1b1b1b; font-size: 11px; color: #9c9c9c;
+    }
+    .vc-chip { height: 16px; padding: 0 8px; border-radius: 3px; background: #363636; display: inline-flex; align-items: center; }
+    .vc-main { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+    .vc-tools {
+      width: 42px; padding: 8px 6px; box-sizing: border-box; display: flex; flex-direction: column;
+      align-items: center; gap: 6px; background: #2b2b2b; border-right: 1px solid #1b1b1b;
+    }
+    .vc-tool {
+      width: 28px; height: 28px; border-radius: 4px; background: #343434;
+      display: flex; align-items: center; justify-content: center; color: #9f9f9f; font-size: 12px;
+    }
+    .vc-tool.active { background: #3f4f6b; color: #e8efff; box-shadow: inset 0 0 0 1px #5278bd; }
+    .vc-stage {
+      flex: 1; min-width: 0; position: relative; display: flex; align-items: center; justify-content: center;
+      padding: 24px; background: #1e1e1e;
+    }
+    .vc-artboard {
+      width: min(560px, 82%); height: min(380px, 76%); background: #272727; border: 1px solid #383838;
+      border-radius: 4px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.45);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+      padding: 24px; box-sizing: border-box; text-align: center;
+    }
+    .vc-dock {
+      width: 256px; background: #2b2b2b; border-left: 1px solid #1b1b1b;
+      display: flex; flex-direction: column; gap: 12px; padding: 10px 12px; box-sizing: border-box;
+    }
+    .vc-tabs { display: flex; gap: 12px; border-bottom: 1px solid #3a3a3a; padding-bottom: 6px; font-size: 11px; color: #9c9c9c; }
+    .vc-tabs .active { color: #f0f0f0; font-weight: 600; }
+    .vc-sec { display: flex; flex-direction: column; gap: 6px; }
+    .vc-sec-title { font-size: 11px; font-weight: 600; color: #b6b6b6; }
+    .vc-skel { height: 22px; border-radius: 4px; background: #333333; border: 1px solid #3c3c3c; }
+    .vc-skel.short { width: 65%; }
+    .vc-progress-wrap { width: min(320px, 100%); display: flex; flex-direction: column; gap: 6px; align-items: stretch; }
+    #vectorcraft_loading_status { font-size: 13px; font-weight: 500; color: #e2e2e2; }
+    #vectorcraft_loading_track { height: 6px; border-radius: 999px; background: #181818; border: 1px solid #383838; overflow: hidden; }
+    #vectorcraft_loading_bar {
+      height: 100%; width: 32%; border-radius: 999px;
+      background: linear-gradient(90deg, #3b82f6, #60a5fa);
+      animation: vc-indet 1.3s ease-in-out infinite;
+    }
+    #vectorcraft_loading_bar.determinate { animation: none; transition: width 120ms linear; }
+    #vectorcraft_loading_pct { font-size: 11px; color: #9c9c9c; min-height: 16px; }
+    .vc-status {
+      height: 22px; padding: 0 12px; display: flex; align-items: center; gap: 12px;
+      background: #242424; border-top: 1px solid #191919; font-size: 11px; color: #8e8e8e;
+    }
+    @keyframes vc-indet {
+      0% { transform: translateX(-100%); }
+      50% { transform: translateX(110%); }
+      100% { transform: translateX(260%); }
+    }
+    @media (max-width: 720px) {
+      .vc-menus, .vc-dock, .vc-ctrl { display: none; }
+      .vc-tools { width: 36px; padding: 6px 4px; }
+    }
   </style>
 </head>
 <body>
   <canvas id="vectorcraft_canvas"></canvas>
-  <div id="vectorcraft_loading"></div>
+  <div id="vectorcraft_loading">
+    <div class="vc-top">
+      <div class="vc-brand"><span class="vc-brand-mark">I2</span><span>Image2cnc</span></div>
+      <div class="vc-menus"><span>File</span><span>Edit</span><span>Object</span><span>Select</span><span>View</span><span>Window</span><span>Help</span></div>
+      <div class="vc-spacer"></div>
+      <span class="vc-pill">Workspace</span>
+    </div>
+    <div class="vc-ctrl">
+      <span class="vc-chip">Image Trace</span>
+      <span class="vc-chip">Layers</span>
+      <span class="vc-chip">Paths</span>
+    </div>
+    <div class="vc-main">
+      <div class="vc-tools">
+        <div class="vc-tool active">↖</div>
+        <div class="vc-tool">▸</div>
+        <div class="vc-tool">✎</div>
+        <div class="vc-tool">□</div>
+        <div class="vc-tool">○</div>
+        <div class="vc-tool">⌖</div>
+      </div>
+      <div class="vc-stage">
+        <div class="vc-artboard">
+          <div class="vc-brand"><span class="vc-brand-mark">I2</span><span>Image2cnc Vector &amp; CNC Studio</span></div>
+          <span id="vectorcraft_loading_status">Loading Image2cnc workspace…</span>
+          <div class="vc-progress-wrap">
+            <div id="vectorcraft_loading_track"><div id="vectorcraft_loading_bar"></div></div>
+            <span id="vectorcraft_loading_pct">Initializing…</span>
+          </div>
+        </div>
+      </div>
+      <div class="vc-dock">
+        <div class="vc-tabs"><span class="active">Properties</span><span>Layers</span><span>Image Trace</span></div>
+        <div class="vc-sec">
+          <div class="vc-sec-title">Quick Actions</div>
+          <div class="vc-skel"></div>
+          <div class="vc-skel short"></div>
+        </div>
+        <div class="vc-sec">
+          <div class="vc-sec-title">Image Trace</div>
+          <div class="vc-skel"></div>
+          <div class="vc-skel"></div>
+          <div class="vc-skel short"></div>
+        </div>
+      </div>
+    </div>
+    <div class="vc-status"><span>100%</span><span class="vc-spacer"></span><span>Ready on load</span></div>
+  </div>
 </body>
 </html>
