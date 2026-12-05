@@ -4496,3 +4496,81 @@ fn default_bw_captures_bright_chromatic_shapes_and_low_contrast_and_shaded_scans
     let area = net_area(&res_sh.paths[0].path).abs();
     assert!((2400.0..3200.0).contains(&area), "unexpected shaded ring area {area}");
 }
+
+#[test]
+fn dark_carved_wood_door_traces_carvings_instead_of_solid_black_blob() {
+    let (w, h) = (280u32, 480u32);
+    let door = Raster::from_fn(w, h, |x, y| {
+        let fx = f64::from(x);
+        let fy = f64::from(y);
+        // White wall around the doorway, with top-left architectural trim.
+        if !(55.0..225.0).contains(&fx) || !(45.0..445.0).contains(&fy) {
+            return [244, 244, 242, 255];
+        }
+        // Metallic silver door handle on the right stile.
+        if ((196.0..216.0).contains(&fx) && (226.0..234.0).contains(&fy))
+            || ((208.0..218.0).contains(&fx) && (214.0..256.0).contains(&fy))
+        {
+            return [178, 178, 182, 255];
+        }
+        // Subtle sagwan wood base (< 128 everywhere!) + lighting gradient + natural grain.
+        let shade = 12.0 * (1.0 - fy / f64::from(h));
+        let grain = 3.5 * (fx * 0.65).sin() + 1.5 * (fy * 0.08 + fx * 0.25).cos();
+        let mut luma = 78.0 + shade + grain;
+
+        // Outer door stile/rail recessed rectangular groove.
+        let on_outer_frame = ((fx - 78.0).abs() < 2.2 || (fx - 202.0).abs() < 2.2) && (70.0..420.0).contains(&fy)
+            || ((fy - 70.0).abs() < 2.2 || (fy - 420.0).abs() < 2.2) && (78.0..202.0).contains(&fx);
+        // Inner carved panel grooves (rings + vertical CNC flutes).
+        let r1 = (fx - 140.0).hypot(fy - 165.0);
+        let r2 = (fx - 140.0).hypot(fy - 315.0);
+        let ring = (r1 - 38.0).abs() < 2.4 || (r1 - 20.0).abs() < 2.0 || (r2 - 42.0).abs() < 2.4;
+        let flutes = (225.0..265.0).contains(&fy)
+            && [95.0, 115.0, 135.0, 155.0, 175.0].iter().any(|cx| (fx - cx).abs() < 2.2);
+        if on_outer_frame || ring || flutes {
+            luma -= 46.0;
+        }
+        let r = (luma * 1.18).clamp(0.0, 255.0) as u8;
+        let g = (luma * 0.88).clamp(0.0, 255.0) as u8;
+        let b = (luma * 0.56).clamp(0.0, 255.0) as u8;
+        [r, g, b, 255]
+    });
+    let res = trace(&door, &TraceParams { ignore_white: true, ..preset("Default").unwrap() });
+    let black_area: f64 = res.paths.iter().map(|p| net_area(&p.path)).sum();
+    let total_px = f64::from(w * h);
+    assert!(
+        res.paths.len() >= 5,
+        "expected outer door frame + carved rings & flutes instead of solid black rectangle, got {} paths",
+        res.paths.len()
+    );
+    assert!(
+        black_area > 2_000.0 && black_area < 0.35 * total_px,
+        "expected traced carved lines rather than solid filled door blob: area={black_area} of {total_px}"
+    );
+
+    // Subtle shallow-relief carved wood door with sunlit upper wood (>128) & shaded lower wood (<128)
+    // plus sensor grain must trace all shallow carvings across both lit & shaded sections.
+    let sunlit_shallow_door = Raster::from_fn(240, 400, |x, y| {
+        let fx = f64::from(x);
+        let fy = f64::from(y);
+        if !(35.0..205.0).contains(&fx) || !(25.0..375.0).contains(&fy) {
+            return [242, 242, 240, 255];
+        }
+        let light = if fy < 180.0 { 148.0 - 0.15 * fy } else { 95.0 - 0.12 * (fy - 180.0) };
+        let noise = 3.5 * jitter(x, y, 17);
+        let mut luma = light + noise;
+        let on_top_arc = (fx - 120.0).hypot(fy - 115.0);
+        let on_bot_ring = (fx - 120.0).hypot(fy - 275.0);
+        if (on_top_arc - 34.0).abs() < 2.2 || (on_bot_ring - 34.0).abs() < 2.2 || ((100.0..290.0).contains(&fy) && (fx - 54.0).abs() < 2.0) {
+            luma -= 24.0;
+        }
+        let r = (luma * 1.15).clamp(0.0, 255.0) as u8;
+        let g = (luma * 0.89).clamp(0.0, 255.0) as u8;
+        let b = (luma * 0.58).clamp(0.0, 255.0) as u8;
+        [r, g, b, 255]
+    });
+    let res_shallow = trace(&sunlit_shallow_door, &TraceParams { ignore_white: true, ..preset("Default").unwrap() });
+    let shallow_area: f64 = res_shallow.paths.iter().map(|p| net_area(&p.path)).sum();
+    assert!(res_shallow.paths.len() >= 3, "expected outer + lit & shaded carved motifs, got {}", res_shallow.paths.len());
+    assert!(shallow_area < 0.30 * f64::from(240 * 400), "solid blob fallback on sunlit shallow door: {shallow_area}");
+}

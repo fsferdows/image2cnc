@@ -43,6 +43,9 @@ pub(crate) fn bw_tone_field(img: &Raster, params: &TraceParams) -> Option<Vec<f3
     if let Some(shaded) = shaded_tone_field(px, w, h) {
         return Some(shaded);
     }
+    if let Some(relief) = dark_relief_tone_field(px, w, h) {
+        return Some(relief);
+    }
     if let Some(chromatic) = chromatic_tone_field(px) {
         return Some(chromatic);
     }
@@ -314,6 +317,251 @@ fn low_contrast_tone_field(px: &[[u8; 4]]) -> Option<Vec<f32>> {
     }
     let shift = 128.0 - otsu;
     Some(px.iter().map(|p| if p[3] < 128 { 255.0 } else { (f64_luma(p) + shift).clamp(0.0, 255.0) as f32 }).collect())
+}
+
+/// 1D `[1, 2, 1] / 4` separable smoothing pass on a `w × h` scalar buffer (clamped borders).
+fn smooth_pass_3x3(src: &[f64], w: usize, h: usize) -> Vec<f64> {
+    let mut tmp = vec![0.0; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let l = src[row + x.saturating_sub(1)];
+            let c = src[row + x];
+            let r = src[row + (x + 1).min(w - 1)];
+            tmp[row + x] = 0.25 * l + 0.5 * c + 0.25 * r;
+        }
+    }
+    let mut out = vec![0.0; w * h];
+    for y in 0..h {
+        let y0 = y.saturating_sub(1) * w;
+        let y1 = y * w;
+        let y2 = (y + 1).min(h - 1) * w;
+        for x in 0..w {
+            out[y1 + x] = 0.25 * tmp[y0 + x] + 0.5 * tmp[y1 + x] + 0.25 * tmp[y2 + x];
+        }
+    }
+    out
+}
+
+/// Prefix-sum helper for `O(1)` rectangular window sums over `w × h`.
+struct BoxIntegral {
+    stride: usize,
+    w: usize,
+    h: usize,
+    sat: Vec<f64>,
+}
+
+impl BoxIntegral {
+    fn from_fn(w: usize, h: usize, mut val: impl FnMut(usize) -> f64) -> Self {
+        let stride = w + 1;
+        let mut sat = vec![0.0; stride * (h + 1)];
+        for y in 0..h {
+            let mut row_sum = 0.0;
+            for x in 0..w {
+                row_sum += val(y * w + x);
+                sat[(y + 1) * stride + x + 1] = sat[y * stride + x + 1] + row_sum;
+            }
+        }
+        Self { stride, w, h, sat }
+    }
+
+    #[inline]
+    fn rect_sum(&self, x: usize, y: usize, rad: usize) -> f64 {
+        let x0 = x.saturating_sub(rad);
+        let y0 = y.saturating_sub(rad);
+        let x1 = (x + rad + 1).min(self.w);
+        let y1 = (y + rad + 1).min(self.h);
+        let s = self.stride;
+        self.sat[y1 * s + x1] - self.sat[y0 * s + x1] - self.sat[y1 * s + x0] + self.sat[y0 * s + x0]
+    }
+}
+
+fn estimate_wall_cutoff(sm: &[f64], px: &[[u8; 4]]) -> f64 {
+    let mut hist = [0u64; 256];
+    let (mut opaque, mut bright) = (0usize, 0usize);
+    for (p, &s) in px.iter().zip(sm) {
+        if p[3] < 128 {
+            continue;
+        }
+        opaque += 1;
+        if s >= 165.0 {
+            bright += 1;
+        }
+        if let Some(slot) = hist.get_mut(s.round().clamp(0.0, 255.0) as usize) {
+            *slot += 1;
+        }
+    }
+    if opaque == 0 || (bright as f64) < 0.08 * opaque as f64 {
+        return 256.0;
+    }
+    let Some((otsu, mu0, mu1, ratio)) = otsu_stats(&hist) else {
+        return 256.0;
+    };
+    if mu1 >= 185.0 && mu1 - mu0 >= 70.0 && ratio >= 0.45 { otsu.clamp(165.0, 215.0) } else { 256.0 }
+}
+
+fn percentile_from_hist(hist: &[u64; 256], total: u64, num: u64, den: u64) -> f64 {
+    let target = ((total * num) / den).max(1);
+    let mut seen = 0u64;
+    for (v, &c) in hist.iter().enumerate() {
+        seen += c;
+        if seen >= target {
+            return v as f64;
+        }
+    }
+    255.0
+}
+
+struct ReliefCtx<'a> {
+    raw: &'a [f64],
+    sm: &'a [f64],
+    surf: &'a [f64],
+    px: &'a [[u8; 4]],
+    w: usize,
+    h: usize,
+}
+
+fn find_dark_interior(sm: &[f64], px: &[[u8; 4]], w: usize, h: usize) -> Option<(Vec<bool>, u64)> {
+    let opaque_count = px.iter().filter(|p| p[3] >= 128).count();
+    if opaque_count < 256 {
+        return None;
+    }
+    let mut dark_interior = vec![false; w * h];
+    let mut dark_hist = [0u64; 256];
+    let mut dark_total = 0u64;
+    for y in 2..h.saturating_sub(2) {
+        for x in 2..w.saturating_sub(2) {
+            let i = y * w + x;
+            if px[i][3] < 128 || sm[i] >= 128.0 {
+                continue;
+            }
+            let max_nb = (y - 2..=y + 2).flat_map(|yy| (x - 2..=x + 2).map(move |xx| yy * w + xx)).fold(0.0f64, |acc, j| acc.max(sm[j]));
+            if max_nb < 140.0 {
+                dark_interior[i] = true;
+                dark_total += 1;
+                if let Some(slot) = dark_hist.get_mut(sm[i].round().clamp(0.0, 255.0) as usize) {
+                    *slot += 1;
+                }
+            }
+        }
+    }
+    if (dark_total as f64) < 0.06 * opaque_count as f64 {
+        return None;
+    }
+    let p5 = percentile_from_hist(&dark_hist, dark_total, 5, 100);
+    let p90 = percentile_from_hist(&dark_hist, dark_total, 90, 100);
+    let p95 = percentile_from_hist(&dark_hist, dark_total, 95, 100);
+    let min_bin_count = (dark_total / 500).max(2);
+    let populated_bins = dark_hist.iter().filter(|&&c| c >= min_bin_count).count();
+    (p95 - p5 >= 14.0 && p90 >= 30.0 && populated_bins >= 8).then_some((dark_interior, dark_total))
+}
+
+fn estimate_local_surface(sm: &[f64], px: &[[u8; 4]], w: usize, h: usize, wall_cutoff: f64) -> (Vec<f64>, Vec<f64>) {
+    let rad = (w.min(h) / 28).clamp(10, 28);
+    let mask: Vec<f64> = px.iter().zip(sm).map(|(p, &s)| if p[3] >= 128 && s < wall_cutoff { 1.0 } else { 0.0 }).collect();
+    let cnt1 = BoxIntegral::from_fn(w, h, |i| mask[i]);
+    let sum1 = BoxIntegral::from_fn(w, h, |i| mask[i] * sm[i]);
+    let mean1: Vec<f64> = (0..w * h)
+        .map(|i| {
+            let c = cnt1.rect_sum(i % w, i / w, rad);
+            if c > 0.5 { sum1.rect_sum(i % w, i / w, rad) / c } else { sm[i] }
+        })
+        .collect();
+    let surf_mask: Vec<f64> = (0..w * h).map(|i| if mask[i] > 0.5 && sm[i] >= mean1[i] - 10.0 { 1.0 } else { 0.0 }).collect();
+    let cnt2 = BoxIntegral::from_fn(w, h, |i| surf_mask[i]);
+    let sum2 = BoxIntegral::from_fn(w, h, |i| surf_mask[i] * sm[i]);
+    let surf = (0..w * h)
+        .map(|i| {
+            let c = cnt2.rect_sum(i % w, i / w, rad);
+            if c > 2.0 { sum2.rect_sum(i % w, i / w, rad) / c } else { mean1[i] }
+        })
+        .collect();
+    (mean1, surf)
+}
+
+fn is_symmetric_valley(sm: &[f64], w: usize, h: usize, x: usize, y: usize) -> bool {
+    if x < 5 || x + 5 >= w || y < 5 || y + 5 >= h {
+        return false;
+    }
+    let c = sm[y * w + x];
+    let axes = [((1isize, 0isize), 4isize), ((0, 1), 4), ((1, 1), 3), ((1, -1), 3)];
+    axes.into_iter().any(|((dx, dy), dist)| {
+        let a = sm[(y as isize - dy * dist) as usize * w + (x as isize - dx * dist) as usize];
+        let b = sm[(y as isize + dy * dist) as usize * w + (x as isize + dx * dist) as usize];
+        a.min(b) - c >= 8.0
+    })
+}
+
+fn relief_groove_cutoff(ctx: &ReliefCtx<'_>, mean1: &[f64], dark_interior: &[bool], dark_total: u64) -> Option<f64> {
+    let mut residual_hist = [0u64; 256];
+    let mut residual_total = 0u64;
+    let mut valley_hits = 0u64;
+    for y in 0..ctx.h {
+        for x in 0..ctx.w {
+            let i = y * ctx.w + x;
+            if !dark_interior[i] {
+                continue;
+            }
+            let dev = (ctx.raw[i] - ctx.sm[i]).abs().round().clamp(0.0, 255.0) as usize;
+            if let Some(slot) = residual_hist.get_mut(dev) {
+                *slot += 1;
+                residual_total += 1;
+            }
+            if mean1[i] - ctx.sm[i] >= 8.0 && is_symmetric_valley(ctx.sm, ctx.w, ctx.h, x, y) {
+                valley_hits += 1;
+            }
+        }
+    }
+    if (valley_hits as f64) < 0.012 * dark_total as f64 {
+        return None;
+    }
+    let noise_mad = if residual_total > 0 { percentile_from_hist(&residual_hist, residual_total, 50, 100) } else { 2.0 };
+    Some((9.0 + 1.8 * noise_mad).clamp(11.0, 24.0))
+}
+
+fn score_relief_tones(ctx: &ReliefCtx<'_>, wall_cutoff: f64, k_cut: f64) -> Vec<f32> {
+    let step_cut = (2.2 * k_cut).max(34.0);
+    let (w, h) = (ctx.w, ctx.h);
+    let mut out = vec![255.0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if ctx.px[i][3] < 128 || ctx.sm[i] >= wall_cutoff {
+                continue;
+            }
+            let probe = 0.35 * ctx.raw[i] + 0.65 * ctx.sm[i];
+            let tone_groove = 128.0 + (k_cut - (ctx.surf[i] - probe).max(0.0)) * 3.5;
+            let max_nb = (y.saturating_sub(2)..=(y + 2).min(h - 1))
+                .flat_map(|yy| (x.saturating_sub(2)..=(x + 2).min(w - 1)).map(move |xx| yy * w + xx))
+                .fold(ctx.sm[i], |acc, j| acc.max(ctx.sm[j]));
+            let edge_gap = max_nb - probe;
+            let hits_wall = wall_cutoff < 255.0 && max_nb >= wall_cutoff;
+            let tone_edge = if hits_wall || edge_gap >= step_cut {
+                128.0 - (edge_gap - if hits_wall { 18.0 } else { step_cut * 0.7 }).max(0.0) * 2.5
+            } else {
+                255.0
+            };
+            out[i] = tone_groove.min(tone_edge).clamp(0.0, 255.0) as f32;
+        }
+    }
+    out
+}
+
+/// Detect dark/shaded photographic relief designs (e.g., dark carved wood doors or shaded 3D
+/// reliefs where global `128` turns the entire object solid black) and normalize local relief
+/// grooves plus object contours cleanly into black ink while rejecting solid flat ink shapes.
+fn dark_relief_tone_field(px: &[[u8; 4]], w: usize, h: usize) -> Option<Vec<f32>> {
+    if w < 32 || h < 32 {
+        return None;
+    }
+    let raw: Vec<f64> = px.iter().map(|p| if p[3] < 128 { 255.0 } else { f64_luma(p) }).collect();
+    let sm = smooth_pass_3x3(&raw, w, h);
+    let (dark_interior, dark_total) = find_dark_interior(&sm, px, w, h)?;
+    let wall_cutoff = estimate_wall_cutoff(&sm, px);
+    let (mean1, surf) = estimate_local_surface(&sm, px, w, h, wall_cutoff);
+    let ctx = ReliefCtx { raw: &raw, sm: &sm, surf: &surf, px, w, h };
+    let k_cut = relief_groove_cutoff(&ctx, &mean1, &dark_interior, dark_total)?;
+    Some(score_relief_tones(&ctx, wall_cutoff, k_cut))
 }
 
 #[cfg(test)]
