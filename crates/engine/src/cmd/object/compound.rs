@@ -97,7 +97,7 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
     if !ids.iter().any(|id| d.node(*id).is_some_and(releases)) {
         return ok();
     }
-    s.edit("Release Compound Path", |d, sel| {
+    let open_layers = s.edit("Release Compound Path", |d, sel| {
         let mut out = vec![];
         let mut released = vec![];
         for id in &ids {
@@ -132,10 +132,11 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
             }
             released.push((*id, parts));
         }
-        d.insert_beside(released, true)?;
+        let open = crate::cmd::buildcmds::apply_compound_release(d, released)?;
         sel.set(out);
-        Ok(())
+        Ok(open)
     })?;
+    crate::cmd::buildcmds::finish_layer_rows(s, &open_layers)?;
     ok()
 }
 

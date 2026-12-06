@@ -41,6 +41,9 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         v.extend([sub("Unlock", unlock), Sep]);
     }
     if roots.is_empty() {
+        if vectorcraft_engine::cmd::can_ungroup_trace(st) {
+            v.extend([c("Ungroup", "object.ungroup"), Sep]);
+        }
         v.extend([
             c("Paste", "edit.paste"),
             Sep,
@@ -115,10 +118,7 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if several {
             v.push(c("Objects on Path", "object.objectsOnPath.attach"));
         }
-        if any(|k| {
-            matches!(k, NodeKind::Compound { .. })
-                || matches!(k, NodeKind::Path { path, guide: false, .. } if path.subpaths.len() > 1)
-        }) {
+        if any(|k| matches!(k, NodeKind::Compound { .. }) || matches!(k, NodeKind::Path { path, guide: false, .. } if path.subpaths.len() > 1)) {
             v.push(c("Release Compound Path", "object.compoundPath.release"));
         }
         // The paragraphs of the selected type, or those the Type tool's selection touches.

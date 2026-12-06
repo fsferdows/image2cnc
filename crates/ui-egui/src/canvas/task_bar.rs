@@ -76,6 +76,12 @@ fn selection_tool_with_selection(app: &VectorcraftApp) -> bool {
         && app.session.active().is_some_and(|st| !st.selection.is_empty())
 }
 
+/// Whether a selection tool is active inside an isolated Image Trace container ready to ungroup.
+fn isolated_trace_ungroup(app: &VectorcraftApp) -> bool {
+    matches!(app.session.tool_id(), "selection" | "directSelection" | "groupSelection")
+        && app.session.active().is_some_and(|st| st.selection.is_empty() && vectorcraft_engine::cmd::can_ungroup_trace(st))
+}
+
 /// The basic shape tools whose Contextual Task Bar shows Edit Path, Fill, Stroke and the selected
 /// shape's properties. The Line Segment tool is not one of them.
 const SHAPE_TOOLS: [&str; 5] = ["rectangle", "roundedRectangle", "ellipse", "polygon", "star"];
@@ -168,7 +174,15 @@ fn anchor(app: &mut VectorcraftApp, view: &CanvasView, on_artboards: bool, blank
         let shown = board.filter(|b| egui::Rect::from_points(&view.quad(*b)).intersects(view.rect));
         return shown.map_or_else(|| vec![view.to_doc(view.rect.center())], corners);
     }
-    let bounds = if on_artboards { picked_artboards_bounds(app) } else { app.selection_bounds() };
+    let bounds = if on_artboards {
+        picked_artboards_bounds(app)
+    } else {
+        app.selection_bounds().or_else(|| {
+            isolated_trace_ungroup(app)
+                .then(|| app.session.active().and_then(|st| st.isolation.and_then(|id| st.doc.bounds_of(&[id], true))))
+                .flatten()
+        })
+    };
     bounds.map(corners).unwrap_or_default()
 }
 
@@ -212,7 +226,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     // The Smooth tool with a path to smooth offers its option, Fidelity, as the same help page
     // describes for the Smooth tool, and Tool Options… for its dialog.
     let smoothing = smooth_tool_on_paths(app, smooth_memo);
-    if !(on_artboards || typing || blank || shaping || smoothing || selection_tool_with_selection(app)) {
+    if !(on_artboards || typing || blank || shaping || smoothing || selection_tool_with_selection(app) || isolated_trace_ungroup(app)) {
         return None;
     }
     // Selected type has the font controls too, as the help page describes
@@ -225,8 +239,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     let is_image = first.as_ref().is_some_and(|f| matches!(f.kind, NodeKind::Image(_)));
     let is_clip_group = first.as_ref().is_some_and(|f| matches!(f.kind, NodeKind::Group { clip: true, .. }));
     let is_compound = first.as_ref().is_some_and(|f| {
-        matches!(f.kind, NodeKind::Compound { .. })
-            || matches!(&f.kind, NodeKind::Path { path, guide: false, .. } if path.subpaths.len() > 1)
+        matches!(f.kind, NodeKind::Compound { .. }) || matches!(&f.kind, NodeKind::Path { path, guide: false, .. } if path.subpaths.len() > 1)
     });
     let open_path = first.as_ref().is_some_and(|f| matches!(&f.kind, NodeKind::Path { path, .. } if !path.is_closed()));
     let text = first.as_ref().and_then(|f| match &f.kind {
@@ -271,6 +284,10 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         // The Fidelity field, then Tool Options… for the dialog that shows it with its slider.
         items.push((tl!("Fidelity:"), "", TASK_BAR_FIDELITY, none()));
         items.push((tl!("Tool Options…"), "settings", "tool.options", json!({"tool": "smooth"})));
+    } else if !typing && n == 0 {
+        if vectorcraft_engine::cmd::can_ungroup_trace(st) {
+            items.push((tl!("Ungroup"), "ungroup", "object.ungroup", none()));
+        }
     } else if !typing {
         // The selection tools' object actions. A Type tool's bar leaves them out, Create Outlines
         // and the type conversions included.
@@ -376,7 +393,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     // canvas, which have no selected objects. A Type tool's bar has the Fill alone. A basic shape
     // tool's bar has the Fill, the Stroke and a live shape's Shape Properties. The Smooth tool's bar
     // has none of them.
-    let objects = !on_artboards && !blank && !smoothing;
+    let objects = n > 0 && !on_artboards && !blank && !smoothing;
     let chips: Vec<Chip> = [
         (objects, Chip::Fill),
         (objects && !typing, Chip::Stroke),

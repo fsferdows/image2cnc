@@ -187,11 +187,16 @@ pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
     let n_sel = super::selection_len(app);
     let first = first_selected(app);
     let kind = first.as_deref().map(|n| &n.kind);
-    let (has_group, can_ungroup, all_vector) = app.session.active().map_or((false, false, false), |st| {
+    let (has_group, can_ungroup, can_release_compound, all_vector) = app.session.active().map_or((false, false, false, false), |st| {
         let kinds = || st.selection.objects.iter().map(|id| st.doc.node(*id).map(|node| &node.kind));
         let has_group = kinds().any(|kind| matches!(kind, Some(NodeKind::Group { .. })));
         let can_ungroup = has_group || vectorcraft_engine::cmd::can_ungroup_trace(st);
-        (has_group, can_ungroup, kinds().all(|kind| matches!(kind, Some(NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }))))
+        let can_release_compound = kinds().any(|kind| {
+            matches!(kind, Some(NodeKind::Compound { .. }))
+                || matches!(kind, Some(NodeKind::Path { path, guide: false, .. }) if path.subpaths.len() > 1)
+        });
+        let all_vector = kinds().all(|kind| matches!(kind, Some(NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })));
+        (has_group, can_ungroup, can_release_compound, all_vector)
     });
     let is_live = matches!(kind, Some(NodeKind::Path { live: Some(l), .. }) if !matches!(**l, LiveShape::Path { .. }));
     // Blend Options for one selected blend, Merge Live Paint for a Live Paint group selected with more to merge into
@@ -216,6 +221,7 @@ pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
     add(blend_options, tl!("Blend Options"), "ui.blendOptions");
     add(repeat_options, tl!("Repeat Options"), "object.repeat.options");
     add(can_ungroup, tl!("Ungroup"), "object.ungroup");
+    add(can_release_compound, tl!("Release Compound Path"), "object.compoundPath.release");
     add(n_sel == 1 && has_group, tl!("Isolate Group"), "object.isolate");
     add(is_live, tl!("Expand Shape"), "object.expandShape");
     // A dynamic symbol instance with appearance changes of its own: Reset shows the symbol's again.

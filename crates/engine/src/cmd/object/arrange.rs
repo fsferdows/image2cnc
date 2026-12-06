@@ -134,6 +134,9 @@ pub(crate) fn unwrap_group_members(n: &Node) -> Option<Vec<Node>> {
 }
 
 pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
+    if crate::cmd::buildcmds::try_ungroup_isolated_empty_trace(s)? {
+        return ok();
+    }
     let ids = selected_roots(s)?;
     if crate::cmd::buildcmds::try_ungroup_trace(s, &ids)? {
         return ok();

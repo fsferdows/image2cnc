@@ -2108,6 +2108,20 @@ fn every_action_the_bar_offers_can_be_turned_off() {
             }),
             &["resizeArtboard", "duplicateArtboards", "rearrangeArtboards", "exportArtboards"],
         ),
+        (
+            "an isolated Image Trace group",
+            Box::new(|app| {
+                let raw: Vec<u8> = (0..40 * 40).flat_map(|i| if i % 40 < 20 { [10u8, 10, 10, 255] } else { [245u8, 245, 245, 255] }).collect();
+                let img =
+                    craft_image_codecs::Image::from_raw(40, 40, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw)
+                        .unwrap();
+                let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+                app.run("file.place", json!({"name": "art.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+                let trace_id = app.run("imageTrace.make", json!({"params": {}})).unwrap()["id"].clone();
+                app.run("object.isolate", json!({"id": trace_id})).unwrap();
+            }),
+            &["ungroup"],
+        ),
     ];
     for (case, setup, expected) in cases {
         let mut app = app();

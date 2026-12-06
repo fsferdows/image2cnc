@@ -6,8 +6,13 @@ use super::pixelgrid::set_pixel_aligned;
 use super::props::set_props;
 use super::shape::{expand_shape, set_live_shape};
 use super::transform::{move_cmd, nudge, reflect, rotate, scale, shear, transform, transform_again};
-use super::{CommandSpec, cmd, has_doc, has_multi, has_selection, has_selection_or_guides};
-use crate::cmd::has_selected_member_or_guide;
+use super::{CommandSpec, Session, cmd, has_doc, has_multi, has_selection, has_selection_or_guides};
+use crate::cmd::{can_ungroup_trace, has_selected_member_or_guide};
+
+fn can_ungroup(s: &Session) -> std::result::Result<(), String> {
+    let st = s.active().ok_or("no document open")?;
+    if !st.selection.is_empty() || can_ungroup_trace(st) { Ok(()) } else { Err("nothing selected".into()) }
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -143,7 +148,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object"],
             Some("Cmd+Shift+G"),
             "{ids?: [id…] (selected first; default: the selection)}",
-            has_selection,
+            can_ungroup,
             ungroup
         ),
         cmd!(

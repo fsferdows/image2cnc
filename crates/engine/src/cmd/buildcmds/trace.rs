@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_color::Swatch;
 use vectorcraft_doc::{ImageObject, LayerColor};
@@ -835,6 +835,45 @@ fn items_to_flat_component_layers(d: &mut Document, state: &mut LayerExpandState
         .collect()
 }
 
+fn can_promote_iso_container(d: &Document, iso_id: NodeId) -> bool {
+    let Some(n) = d.node(iso_id) else { return false };
+    if !parent_accepts_layers(d, iso_id) {
+        return false;
+    }
+    is_trace_group(n)
+        || (matches!(n.kind, NodeKind::Group { clip: false, .. })
+            && has_trace_ancestor(d, iso_id)
+            && !vectorcraft_render::effects::has_pathfinder(n)
+            && n.appearance.effects.is_empty())
+}
+
+fn flattenable_ancestors_within(d: &Document, ancestor: NodeId, id: NodeId) -> bool {
+    let Some(ancestry) = d.ancestry(id) else { return false };
+    let mut within = false;
+    for aid in ancestry {
+        if aid == id {
+            return within;
+        }
+        if aid == ancestor {
+            within = true;
+            continue;
+        }
+        if !within {
+            continue;
+        }
+        let Some(n) = d.node(aid) else { return false };
+        let ok = n.is_layer()
+            || (matches!(n.kind, NodeKind::Group { clip: false, .. })
+                && !is_seam_fills(n)
+                && !vectorcraft_render::effects::has_pathfinder(n)
+                && n.appearance.effects.is_empty());
+        if !ok {
+            return false;
+        }
+    }
+    false
+}
+
 fn needs_trace_layer_unwrap(d: &Document, iso: Option<NodeId>, id: NodeId) -> bool {
     let Some(n) = d.node(id) else { return false };
     if is_trace_group(n) && iso != Some(id) && parent_accepts_layers(d, id) {
@@ -846,7 +885,11 @@ fn needs_trace_layer_unwrap(d: &Document, iso: Option<NodeId>, id: NodeId) -> bo
         return false;
     }
     let parent_ok = parent_accepts_layers(d, id)
-        || iso.is_some_and(|i| d.parent_of(id) == Some(i) && d.node(i).is_some_and(is_trace_group) && parent_accepts_layers(d, i));
+        || iso.is_some_and(|i| {
+            crate::cmd::inside_isolation(d, i, id)
+                && (d.node(i).is_some_and(Node::is_layer) || can_promote_iso_container(d, i))
+                && flattenable_ancestors_within(d, i, id)
+        });
     if !parent_ok {
         return false;
     }
@@ -855,9 +898,9 @@ fn needs_trace_layer_unwrap(d: &Document, iso: Option<NodeId>, id: NodeId) -> bo
             if !is_seam_fills(n) {
                 true
             } else {
-                !d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| {
-                    p.is_layer() && p.name.as_deref() == Some(SEAM_FILLS_NAME) && p.children().is_some_and(|c| c.len() == 1)
-                })
+                !d.parent_of(id)
+                    .and_then(|p| d.node(p))
+                    .is_some_and(|p| p.is_layer() && p.name.as_deref() == Some(SEAM_FILLS_NAME) && p.children().is_some_and(|c| c.len() == 1))
             }
         }
         NodeKind::Layer { children, .. } => {
@@ -871,9 +914,18 @@ fn needs_trace_layer_unwrap(d: &Document, iso: Option<NodeId>, id: NodeId) -> bo
             if is_seam_fills(parent) {
                 return false;
             }
-            is_trace_container(parent) || (parent.is_layer() && parent.children().is_some_and(|c| c.len() > 1))
+            !(parent.is_layer() && !is_trace_layer(parent) && parent.children().is_some_and(|c| c.len() == 1))
         }
     }
+}
+
+fn trace_container_has_bare_items(d: &Document, iso_id: NodeId) -> bool {
+    let Some(n) = d.node(iso_id) else { return false };
+    if is_trace_group(n) && parent_accepts_layers(d, iso_id) {
+        return n.children().is_some_and(|ch| ch.iter().any(|c| !matches!(c.kind, NodeKind::Image(_))));
+    }
+    (n.is_layer() || can_promote_iso_container(d, iso_id))
+        && n.children().is_some_and(|ch| ch.iter().any(|c| needs_trace_layer_unwrap(d, Some(iso_id), c.id)))
 }
 
 /// Whether `object.ungroup` can split selected traced paths or containers into individual layers.
@@ -883,20 +935,26 @@ pub fn can_ungroup_trace(st: &crate::DocState) -> bool {
     }
     let iso = trace_iso_root(st);
     let sel_ids = st.selection.in_paint_order(&st.doc);
-    let raw = match crate::cmd::ordinary_isolation(st) {
+    let raw: Vec<NodeId> = match crate::cmd::ordinary_isolation(st) {
         Some(root) => sel_ids.into_iter().filter(|id| crate::cmd::inside_isolation(&st.doc, root, *id)).collect(),
         None => sel_ids,
     };
     let ids = crate::cmd::edit::roots_of(&st.doc, raw);
-    !ids.is_empty() && ids.iter().any(|id| needs_trace_layer_unwrap(&st.doc, iso, *id))
+    if ids.is_empty() {
+        return iso.is_some_and(|iso_id| trace_container_has_bare_items(&st.doc, iso_id));
+    }
+    ids.iter().any(|id| needs_trace_layer_unwrap(&st.doc, iso, *id))
 }
 
 fn promote_isolated_trace_group(d: &mut Document, state: &mut LayerExpandState, iso_id: NodeId) -> Result<()> {
     let orig = d.node(iso_id).cloned().ok_or(EngineError::NoNode(iso_id))?;
     let mut kept = orig.children().cloned().unwrap_or_default();
-    kept.retain(|c| !matches!(c.kind, NodeKind::Image(_)));
+    if is_trace_group(&orig) {
+        kept.retain(|c| !matches!(c.kind, NodeKind::Image(_)));
+    }
+    let name = if is_trace_group(&orig) { Some(TRACE_NAME.into()) } else { orig.name.clone() };
     let color = state.layers.next_color();
-    let mut layer = group_node_to_layer(orig, color, Some(TRACE_NAME.into()), vec![]);
+    let mut layer = group_node_to_layer(orig, color, name, vec![]);
     state.layers.add(&layer);
     if let Some(ch) = layer.children_mut() {
         *ch = kept;
@@ -909,6 +967,57 @@ fn promote_isolated_trace_group(d: &mut Document, state: &mut LayerExpandState, 
     }
     state.open.push(iso_id);
     Ok(())
+}
+
+fn node_contains_any(node: &Node, set: &HashSet<NodeId>) -> bool {
+    set.contains(&node.id) || node.children().is_some_and(|ch| ch.iter().any(|c| node_contains_any(c, set)))
+}
+
+fn ungroup_isolated_trace_container(d: &mut Document, state: &mut LayerExpandState, iso_id: NodeId, ids: &[NodeId]) -> Result<Vec<NodeId>> {
+    if d.node(iso_id).is_some_and(|n| can_promote_iso_container(d, iso_id) && !ids.contains(&iso_id) && !n.is_layer()) {
+        promote_isolated_trace_group(d, state, iso_id)?;
+    } else if d.node(iso_id).is_some_and(Node::is_layer) {
+        if let Some(anc) = d.ancestry(iso_id) {
+            state.open.extend(anc);
+        }
+        state.open.push(iso_id);
+    }
+    let children = d.node(iso_id).and_then(Node::children).cloned().unwrap_or_default();
+    let sel_set: HashSet<NodeId> = ids.iter().copied().collect();
+    let select_all_leaves = ids.is_empty() || ids.contains(&iso_id);
+    let mut ungrouped = Vec::new();
+    let mut new_sel = Vec::new();
+    for ch in children {
+        if needs_trace_layer_unwrap(d, Some(iso_id), ch.id) {
+            let start = state.leaves.len();
+            let items = if is_trace_group(&ch) { ch.children().cloned().unwrap_or_default() } else { vec![ch.clone()] };
+            let layers = items_to_flat_component_layers(d, state, items);
+            if select_all_leaves || sel_set.contains(&ch.id) {
+                new_sel.extend(state.leaves[start..].iter().copied());
+            } else if node_contains_any(&ch, &sel_set) {
+                for &leaf in &state.leaves[start..] {
+                    if sel_set.contains(&leaf) {
+                        new_sel.push(leaf);
+                    }
+                }
+            }
+            ungrouped.push((ch.id, layers));
+        } else if !select_all_leaves && sel_set.contains(&ch.id) {
+            if let Some(out) = crate::cmd::object::unwrap_group_members(&ch) {
+                new_sel.extend(out.iter().map(|c| c.id));
+                ungrouped.push((ch.id, out));
+            } else {
+                new_sel.push(ch.id);
+            }
+        }
+    }
+    if !ungrouped.is_empty() {
+        d.insert_beside(ungrouped, true)?;
+    }
+    if new_sel.is_empty() && !state.leaves.is_empty() {
+        new_sel.extend(state.leaves.iter().copied());
+    }
+    Ok(new_sel)
 }
 
 fn ungroup_one_trace_target(
@@ -937,6 +1046,28 @@ fn ungroup_one_trace_target(
     Some((id, out))
 }
 
+/// Ungroup an isolated Image Trace container even when nothing inside it is currently selected,
+/// promoting every traced element into an individual layer and selecting the resulting artwork.
+pub(crate) fn try_ungroup_isolated_empty_trace(s: &mut Session) -> Result<bool> {
+    let iso_id = {
+        let st = s.doc()?;
+        let Some(iso) = trace_iso_root(st) else { return Ok(false) };
+        let any_sel = st.selection.in_paint_order(&st.doc).into_iter().any(|id| crate::cmd::inside_isolation(&st.doc, iso, id));
+        if any_sel || !trace_container_has_bare_items(&st.doc, iso) {
+            return Ok(false);
+        }
+        iso
+    };
+    let open_layers = s.edit("Ungroup", |d, sel| {
+        let mut state = LayerExpandState::new(d);
+        let new_sel = ungroup_isolated_trace_container(d, &mut state, iso_id, &[])?;
+        sel.set(new_sel);
+        Ok(state.open)
+    })?;
+    open_layer_rows(s, &open_layers)?;
+    Ok(true)
+}
+
 /// Ungroup selected Image Trace groups, isolated trace sub-groups, or bare traced paths into
 /// individual per-component layers, returning `Ok(true)` if handled.
 pub(crate) fn try_ungroup_trace(s: &mut Session, ids: &[NodeId]) -> Result<bool> {
@@ -951,11 +1082,15 @@ pub(crate) fn try_ungroup_trace(s: &mut Session, ids: &[NodeId]) -> Result<bool>
     }
     let open_layers = s.edit("Ungroup", |d, sel| {
         let mut state = LayerExpandState::new(d);
-        if let Some(iso_id) = trace_iso
-            && d.node(iso_id).is_some_and(|n| is_trace_group(n) && !ids.contains(&iso_id))
-            && parent_accepts_layers(d, iso_id)
-        {
-            promote_isolated_trace_group(d, &mut state, iso_id)?;
+        let whole_iso = trace_iso.filter(|&iso_id| {
+            !ids.contains(&iso_id)
+                && (d.node(iso_id).is_some_and(is_trace_container) || can_promote_iso_container(d, iso_id))
+                && parent_accepts_layers(d, iso_id)
+        });
+        if let Some(iso_id) = whole_iso {
+            let new_sel = ungroup_isolated_trace_container(d, &mut state, iso_id, ids)?;
+            sel.set(new_sel);
+            return Ok(state.open);
         }
         let mut ungrouped = Vec::new();
         let mut new_sel = Vec::new();
@@ -970,6 +1105,57 @@ pub(crate) fn try_ungroup_trace(s: &mut Session, ids: &[NodeId]) -> Result<bool>
     })?;
     open_layer_rows(s, &open_layers)?;
     Ok(true)
+}
+
+fn should_split_released_compound_into_layers(d: &Document, id: NodeId) -> Option<NodeId> {
+    let pid = d.parent_of(id)?;
+    let parent = d.node(pid)?;
+    if is_trace_layer(parent) {
+        return Some(id);
+    }
+    let gp_id = d.parent_of(pid)?;
+    let gp = d.node(gp_id)?;
+    if !(parent.is_layer() && gp.is_layer() && parent.children().is_some_and(|ch| ch.len() == 1)) {
+        return None;
+    }
+    let in_layer_stack = has_trace_ancestor(d, pid) || gp.children().is_some_and(|sibs| sibs.iter().all(|s| s.is_layer()));
+    in_layer_stack.then_some(pid)
+}
+
+/// Apply `object.compoundPath.release` replacements, wrapping each released subpath in its own
+/// sublayer when releasing a compound path inside an expanded/ungrouped trace component layer.
+pub(crate) fn apply_compound_release(d: &mut Document, entries: Vec<(NodeId, Vec<Node>)>) -> Result<Vec<NodeId>> {
+    let mut state = LayerExpandState::new(d);
+    let mut mapped = Vec::with_capacity(entries.len());
+    for (id, parts) in entries {
+        if let Some(replace_target) = should_split_released_compound_into_layers(d, id) {
+            let open_root = if replace_target == id { d.parent_of(id) } else { d.parent_of(replace_target) };
+            if let Some(root) = open_root {
+                if let Some(anc) = d.ancestry(root) {
+                    state.open.extend(anc);
+                }
+                state.open.push(root);
+            }
+            let layers: Vec<Node> = parts
+                .into_iter()
+                .map(|part| {
+                    let name = component_layer_name(&part, &mut state.idx);
+                    let layer = wrap_in_layer(d, &mut state.layers, &name, Arc::new(part));
+                    Arc::try_unwrap(layer).unwrap_or_else(|a| (*a).clone())
+                })
+                .collect();
+            mapped.push((replace_target, layers));
+        } else {
+            mapped.push((id, parts));
+        }
+    }
+    d.insert_beside(mapped, true)?;
+    Ok(state.open)
+}
+
+/// Open any Layers panel rows populated by trace or compound layer expansion.
+pub(crate) fn finish_layer_rows(s: &mut Session, open: &[NodeId]) -> Result<()> {
+    open_layer_rows(s, open)
 }
 
 /// Expand by color: an expanded trace's `items` (bottom-most first) in a group for each paint, a

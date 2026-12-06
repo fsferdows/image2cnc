@@ -88,7 +88,11 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     });
     super::section(tl!("Quick Actions")).show(ui, |ui, _| {
+        let trace_ungroup = app.session.active().is_some_and(vectorcraft_engine::cmd::can_ungroup_trace);
         Grid::new(super::action_columns(ui.available_width())).show(ui, |ui, _| {
+            if trace_ungroup {
+                Button::command(CommandRef::new("object.ungroup")).label(tl!("Ungroup")).sizing(Sizing::FillWidth).show(ui);
+            }
             // The reference panel's buttons name the dialog without the menu's ellipsis.
             for (command, label) in [("file.documentSetup", tl!("Document Setup")), ("edit.preferences", tl!("Preferences"))] {
                 Button::command(CommandRef::new(command)).label(label).sizing(Sizing::FillWidth).show(ui);

@@ -1543,9 +1543,7 @@ fn expand_button_and_menu_separate_components_into_editable_layers() {
     menu_app.trace_runs.off_the_ui_thread = false;
     menu_app.session.execute("file.new", &json!({"width": 120, "height": 120})).unwrap();
     let menu_img = image::RgbaImage::from_fn(80, 80, |x, y| {
-        if (10..35).contains(&x) && (10..35).contains(&y) {
-            image::Rgba([0, 0, 0, 255])
-        } else if (45..70).contains(&x) && (45..70).contains(&y) {
+        if ((10..35).contains(&x) && (10..35).contains(&y)) || ((45..70).contains(&x) && (45..70).contains(&y)) {
             image::Rgba([0, 0, 0, 255])
         } else {
             image::Rgba([255, 255, 255, 255])

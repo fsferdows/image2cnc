@@ -1972,3 +1972,45 @@ fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
     panel.app().run("edit.undo", json!({})).unwrap();
     assert!(panel.app().session.active().unwrap().doc == original);
 }
+
+#[test]
+fn quick_actions_offer_release_compound_path_and_ungroup_after_trace_isolate() {
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 60.0, 60.0);
+    let b = rect(&mut app, 35.0, 35.0, 30.0, 30.0);
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run("object.compoundPath.make", json!({})).unwrap();
+    let offered: Vec<&str> = quick_actions(&mut app).iter().map(|act| act.command).collect();
+    assert!(offered.contains(&"object.compoundPath.release"), "compound quick actions: {offered:?}");
+
+    // Place a bitmap, Image Trace it, isolate the trace group (selection becomes empty), and verify
+    // Properties Quick Actions immediately offers and executes Ungroup into individual layers.
+    let mut app2 = new_app();
+    let raw: Vec<u8> = (0..40 * 40)
+        .flat_map(|i| {
+            let (x, y) = (i % 40, i / 40);
+            if (8..20).contains(&x) && (8..32).contains(&y) {
+                [0u8, 0, 0, 255]
+            } else if (24..34).contains(&x) && (8..32).contains(&y) {
+                [210u8, 40, 40, 255]
+            } else {
+                [250u8, 250, 250, 255]
+            }
+        })
+        .collect();
+    let img = craft_image_codecs::Image::from_raw(40, 40, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    app2.run("file.place", json!({"name": "art.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    let traced = app2.run("imageTrace.make", json!({"params": {"mode": "color", "palette": "limited", "colors": 4}})).unwrap();
+    let gid = vectorcraft_doc::NodeId(traced["id"].as_u64().unwrap());
+    app2.run("object.isolate", json!({"id": gid.0})).unwrap();
+    assert!(app2.session.active().unwrap().selection.is_empty());
+
+    let mut panel = Panel::new(app2, show);
+    assert!(panel.shows("Ungroup"), "isolated Image Trace with empty selection offers Ungroup in Properties");
+    panel.click("Ungroup");
+    let app2 = panel.app();
+    let trace_layer = app2.session.active().unwrap().doc.node(gid).unwrap();
+    assert!(trace_layer.is_layer());
+    assert!(trace_layer.children().unwrap().iter().all(|c| c.is_layer()), "clicking Ungroup separates all traced items into layers");
+}

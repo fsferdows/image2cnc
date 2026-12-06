@@ -4474,11 +4474,7 @@ fn default_bw_captures_bright_chromatic_shapes_and_low_contrast_and_shaded_scans
     // 2. Low-contrast gray ink [145] on cream paper [238, 235, 228] must trace at default threshold.
     let low_contrast = Raster::from_fn(200, 200, |x, y| {
         let d = (f64::from(x) - 100.0).hypot(f64::from(y) - 100.0);
-        if (d - 60.0).abs() < 3.0 || ((30..170).contains(&x) && (100..=101).contains(&y)) {
-            [145, 145, 145, 255]
-        } else {
-            [238, 235, 228, 255]
-        }
+        if (d - 60.0).abs() < 3.0 || ((30..170).contains(&x) && (100..=101).contains(&y)) { [145, 145, 145, 255] } else { [238, 235, 228, 255] }
     });
     let res_lc = trace(&low_contrast, &preset("Black and White Logo").unwrap());
     assert_eq!(res_lc.paths.len(), 1, "low-contrast scan produced {} paths", res_lc.paths.len());
@@ -4508,9 +4504,7 @@ fn dark_carved_wood_door_traces_carvings_instead_of_solid_black_blob() {
             return [244, 244, 242, 255];
         }
         // Metallic silver door handle on the right stile.
-        if ((196.0..216.0).contains(&fx) && (226.0..234.0).contains(&fy))
-            || ((208.0..218.0).contains(&fx) && (214.0..256.0).contains(&fy))
-        {
+        if ((196.0..216.0).contains(&fx) && (226.0..234.0).contains(&fy)) || ((208.0..218.0).contains(&fx) && (214.0..256.0).contains(&fy)) {
             return [178, 178, 182, 255];
         }
         // Subtle sagwan wood base (< 128 everywhere!) + lighting gradient + natural grain.
@@ -4525,8 +4519,7 @@ fn dark_carved_wood_door_traces_carvings_instead_of_solid_black_blob() {
         let r1 = (fx - 140.0).hypot(fy - 165.0);
         let r2 = (fx - 140.0).hypot(fy - 315.0);
         let ring = (r1 - 38.0).abs() < 2.4 || (r1 - 20.0).abs() < 2.0 || (r2 - 42.0).abs() < 2.4;
-        let flutes = (225.0..265.0).contains(&fy)
-            && [95.0, 115.0, 135.0, 155.0, 175.0].iter().any(|cx| (fx - cx).abs() < 2.2);
+        let flutes = (225.0..265.0).contains(&fy) && [95.0, 115.0, 135.0, 155.0, 175.0].iter().any(|cx| (fx - cx).abs() < 2.2);
         if on_outer_frame || ring || flutes {
             luma -= 46.0;
         }
@@ -4573,4 +4566,103 @@ fn dark_carved_wood_door_traces_carvings_instead_of_solid_black_blob() {
     let shallow_area: f64 = res_shallow.paths.iter().map(|p| net_area(&p.path)).sum();
     assert!(res_shallow.paths.len() >= 3, "expected outer + lit & shaded carved motifs, got {}", res_shallow.paths.len());
     assert!(shallow_area < 0.30 * f64::from(240 * 400), "solid blob fallback on sunlit shallow door: {shallow_area}");
+}
+
+#[test]
+fn relief_tracing_handles_sunlit_teak_beveled_grain_gray_relief_and_flat_brown() {
+    let (w, h) = (280u32, 420u32);
+    let gt_carved = |x: u32, y: u32| -> bool {
+        let fx = f64::from(x);
+        let fy = f64::from(y);
+        let outer = (((fx - 68.0).abs() < 3.0 || (fx - 212.0).abs() < 3.0) && (58.0..362.0).contains(&fy))
+            || (((fy - 58.0).abs() < 3.0 || (fy - 362.0).abs() < 3.0) && (68.0..212.0).contains(&fx));
+        let top_ring = (fx - 140.0).hypot(fy - 145.0) - 42.0;
+        let top_rosette = (fx - 140.0).hypot(fy - 145.0) < 16.0;
+        let bot_ring = (fx - 140.0).hypot(fy - 275.0) - 44.0;
+        let center_flutes = (195.0..225.0).contains(&fy) && [92.0, 116.0, 140.0, 164.0, 188.0].iter().any(|cx| (fx - cx).abs() < 2.6);
+        outer || top_ring.abs() < 3.2 || top_rosette || bot_ring.abs() < 3.2 || center_flutes
+    };
+
+    // 1. Sunlit teak carved wood door (entirely warm & luma > 128).
+    let sunlit_teak = Raster::from_fn(w, h, |x, y| {
+        if !(35..245).contains(&x) || !(30..390).contains(&y) {
+            return [242, 240, 236, 255];
+        }
+        let fx = f64::from(x);
+        let fy = f64::from(y);
+        let base = 156.0 - 0.02 * fy + 3.0 * (fx * 0.35).sin();
+        let luma = if gt_carved(x, y) { base - 24.0 } else { base };
+        [(luma * 1.15).clamp(0.0, 255.0) as u8, (luma * 0.90).clamp(0.0, 255.0) as u8, (luma * 0.58).clamp(0.0, 255.0) as u8, 255]
+    });
+    let dark_area = |res: &TraceResult| -> (usize, f64) {
+        let dark: Vec<&TracedPath> = res.paths.iter().filter(|p| p.color[0] < 128).collect();
+        (dark.len(), dark.iter().map(|p| net_area(&p.path).abs()).sum())
+    };
+    let res_teak = trace(&sunlit_teak, &preset("Default").unwrap());
+    let (teak_n, teak_area) = dark_area(&res_teak);
+    assert!(teak_n >= 5, "sunlit teak traced only {teak_n} dark paths");
+    assert!(teak_area > 3_000.0 && teak_area < 0.28 * f64::from(w * h), "sunlit teak turned into blob: area={teak_area}");
+
+    // 2. Dark 3D beveled sagwan door with heavy wood grain (top shadow bevel + bright bottom lip).
+    let dark_bevel = Raster::from_fn(w, h, |x, y| {
+        if !(35..245).contains(&x) || !(30..390).contains(&y) {
+            return [242, 240, 236, 255];
+        }
+        let fx = f64::from(x);
+        let fy = f64::from(y);
+        let grain = 7.0 * (fx * 0.32).sin() + 4.0 * (fx * 0.08 + fy * 0.02).cos();
+        let base = 74.0 + 18.0 * (1.0 - fy / f64::from(h)) + grain;
+        let carved = gt_carved(x, y);
+        let above = y > 0 && gt_carved(x, y - 1);
+        let below = y + 1 < h && gt_carved(x, y + 1);
+        let luma = if carved {
+            if !below {
+                base + 22.0
+            } else if !above {
+                (base - 40.0).max(8.0)
+            } else {
+                (base - 24.0).max(10.0)
+            }
+        } else {
+            base
+        };
+        [(luma * 1.18).clamp(0.0, 255.0) as u8, (luma * 0.86).clamp(0.0, 255.0) as u8, (luma * 0.54).clamp(0.0, 255.0) as u8, 255]
+    });
+    let res_bevel = trace(&dark_bevel, &preset("Default").unwrap());
+    let (bevel_n, bevel_area) = dark_area(&res_bevel);
+    assert!(bevel_n >= 5, "dark beveled sagwan traced only {bevel_n} dark paths");
+    assert!(bevel_area > 3_000.0 && bevel_area < 0.28 * f64::from(w * h), "dark beveled sagwan area out of range: {bevel_area}");
+
+    // 3. Full-frame neutral gray 3D CNC relief without any surrounding white wall.
+    let gray_relief = Raster::from_fn(w, h, |x, y| {
+        let fx = f64::from(x);
+        let fy = f64::from(y);
+        let base = 175.0 - 30.0 * (fy / f64::from(h)) + 15.0 * (fx / f64::from(w));
+        let carved = gt_carved(x, y);
+        let above = y > 0 && gt_carved(x, y - 1);
+        let below = y + 1 < h && gt_carved(x, y + 1);
+        let luma = if carved {
+            if !below {
+                base + 18.0
+            } else if !above {
+                base - 38.0
+            } else {
+                base - 24.0
+            }
+        } else {
+            base
+        };
+        let v = luma.clamp(0.0, 255.0) as u8;
+        [v, v, v, 255]
+    });
+    let res_gray = trace(&gray_relief, &preset("Default").unwrap());
+    let (gray_n, gray_area) = dark_area(&res_gray);
+    assert!(gray_n >= 5, "gray 3D relief traced only {gray_n} dark paths");
+    assert!(gray_area > 3_000.0 && gray_area < 0.28 * f64::from(w * h), "gray 3D relief area out of range: {gray_area}");
+
+    // 4. Negative check: flat solid warm-brown graphic on white must stay 1 solid filled shape.
+    let flat_brown =
+        Raster::from_fn(120, 120, |x, y| if (20..100).contains(&x) && (20..100).contains(&y) { [170, 110, 45, 255] } else { [245, 245, 243, 255] });
+    let res_flat = trace(&flat_brown, &TraceParams { ignore_white: true, ..preset("Default").unwrap() });
+    assert_eq!(res_flat.paths.len(), 1, "flat brown square should remain 1 solid path, got {}", res_flat.paths.len());
 }

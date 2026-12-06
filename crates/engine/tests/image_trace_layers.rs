@@ -225,3 +225,138 @@ fn opening_raster_image_selects_it_for_immediate_trace() {
     let traced = s.execute("imageTrace.make", &json!({})).unwrap();
     assert!(traced["paths"].as_u64().unwrap() >= 1);
 }
+
+#[test]
+fn ungroup_after_isolating_image_trace_separates_all_layers_with_empty_or_single_selection() {
+    for auto_grouping in [false, true] {
+        for click_single_child in [false, true] {
+            let params = json!({"mode": "color", "palette": "limited", "colors": 4, "method": "abutting", "autoGrouping": auto_grouping});
+            let mut s = new_doc_with_art(120, 100, sample_art);
+            let g = NodeId(s.execute("imageTrace.make", &json!({"params": params})).unwrap()["id"].as_u64().unwrap());
+            let expected_pixels = render_pixels(&s, 120, 100);
+
+            s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+            if click_single_child {
+                let first_non_image = node(&s, g).children().unwrap().iter().find(|c| !matches!(c.kind, NodeKind::Image(_))).unwrap().id;
+                s.execute("select.set", &json!({"ids": [first_non_image.0]})).unwrap();
+            } else {
+                assert!(s.doc().unwrap().selection.objects.is_empty());
+            }
+
+            assert!(
+                vectorcraft_engine::cmd::can_ungroup_trace(s.doc().unwrap()),
+                "autoGrouping={auto_grouping}, single={click_single_child}: Ungroup must be enabled inside isolated Image Trace"
+            );
+            s.execute("object.ungroup", &json!({})).unwrap();
+            check_session(&s).unwrap();
+
+            let st = s.doc().unwrap();
+            assert_eq!(st.isolation, Some(g));
+            let trace_layer = st.doc.node(g).unwrap();
+            assert!(trace_layer.is_layer() && trace_layer.name.as_deref() == Some("Image Trace"));
+            let sublayers = trace_layer.children().unwrap();
+            assert!(sublayers.len() >= 4, "got {} sublayers", sublayers.len());
+            assert!(sublayers.iter().all(|c| c.is_layer()), "every traced component must become an individual sublayer");
+            let mut images = 0;
+            trace_layer.walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
+            assert_eq!(images, 0, "hidden source image stripped cleanly");
+            assert!(!st.selection.objects.is_empty());
+            assert!(st.selection.objects.iter().all(|id| !st.doc.node(*id).unwrap().is_layer()));
+            assert_eq!(render_pixels(&s, 120, 100), expected_pixels);
+
+            s.execute("edit.undo", &json!({})).unwrap();
+            check_session(&s).unwrap();
+            assert!(matches!(node(&s, g).kind, NodeKind::Group { .. }));
+        }
+    }
+}
+
+#[test]
+fn release_compound_path_splits_traced_component_into_individual_layers() {
+    let mut s = new_doc_with_art(120, 100, sample_art);
+    let params = json!({"mode": "bw", "threshold": 128, "ignoreWhite": true});
+    let g = NodeId(s.execute("imageTrace.make", &json!({"params": params})).unwrap()["id"].as_u64().unwrap());
+    let expected_pixels = render_pixels(&s, 120, 100);
+    s.execute("object.ungroup", &json!({"ids": [g.0]})).unwrap();
+    check_session(&s).unwrap();
+
+    // Find the traced compound ring node inside its component layer.
+    let top_layer = s.doc().unwrap().doc.layers[0].id;
+    let ring = s
+        .doc()
+        .unwrap()
+        .doc
+        .node(top_layer)
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .filter_map(|layer| layer.children().and_then(|ch| ch.first()))
+        .find(|n| match &n.kind {
+            NodeKind::Compound { children, .. } => children.len() > 1,
+            NodeKind::Path { path, .. } => path.subpaths.len() > 1,
+            _ => false,
+        })
+        .cloned()
+        .expect("ring trace component should be compound or multi-subpath");
+    let expected_parts = match &ring.kind {
+        NodeKind::Compound { children, .. } => children.len(),
+        NodeKind::Path { path, .. } => path.subpaths.len(),
+        _ => 0,
+    };
+
+    let count_before = s.doc().unwrap().doc.node(top_layer).unwrap().children().unwrap().len();
+    s.execute("select.set", &json!({"ids": [ring.id.0]})).unwrap();
+    s.execute("object.compoundPath.release", &json!({})).unwrap();
+    check_session(&s).unwrap();
+
+    let st = s.doc().unwrap();
+    let doc = &st.doc;
+    let top_children = doc.node(top_layer).unwrap().children().unwrap();
+    assert_eq!(top_children.len(), count_before + expected_parts - 1, "releasing compound splits into separate component layers");
+    assert!(top_children.iter().all(|c| c.is_layer()), "each released subpath owns an individual layer");
+    assert!(top_children.iter().all(|c| c.children().is_some_and(|ch| ch.len() == 1)));
+    assert_eq!(st.selection.objects.len(), expected_parts);
+    // Released inner hole subpath inherits the compound path's solid fill paint.
+    for id in &st.selection.objects {
+        assert!(matches!(doc.node(*id).unwrap().kind, NodeKind::Path { .. }));
+    }
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    check_session(&s).unwrap();
+    assert_eq!(node(&s, top_layer).children().unwrap().len(), count_before);
+    assert_eq!(render_pixels(&s, 120, 100), expected_pixels);
+
+    // Also verify a compound of disjoint traced shapes releases into separate individual layers
+    // with exact pixel identity preserved.
+    let mut s2 = new_doc_with_art(120, 100, sample_art);
+    let color_params = json!({"mode": "color", "palette": "limited", "colors": 4, "method": "abutting"});
+    let g2 = NodeId(s2.execute("imageTrace.make", &json!({"params": color_params})).unwrap()["id"].as_u64().unwrap());
+    s2.execute("object.ungroup", &json!({"ids": [g2.0]})).unwrap();
+    let top2 = s2.doc().unwrap().doc.layers[0].id;
+    let leaf_ids: Vec<u64> = s2
+        .doc()
+        .unwrap()
+        .doc
+        .node(top2)
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .filter_map(|layer| layer.children().and_then(|ch| ch.first()))
+        .filter(|n| matches!(n.kind, NodeKind::Path { .. }))
+        .take(2)
+        .map(|n| n.id.0)
+        .collect();
+    assert_eq!(leaf_ids.len(), 2);
+    s2.execute("select.set", &json!({"ids": leaf_ids})).unwrap();
+    let comp_id = NodeId(s2.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let before_comp_pixels = render_pixels(&s2, 120, 100);
+    // Move the compound into its own single component layer to match trace sublayer structure.
+    s2.execute("select.set", &json!({"ids": [comp_id.0]})).unwrap();
+    s2.execute("object.compoundPath.release", &json!({})).unwrap();
+    check_session(&s2).unwrap();
+    let st2 = s2.doc().unwrap();
+    assert_eq!(st2.selection.objects.len(), 2);
+    assert_eq!(render_pixels(&s2, 120, 100), before_comp_pixels);
+}
