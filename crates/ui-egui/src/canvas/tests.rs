@@ -6726,3 +6726,58 @@ fn the_task_bar_offers_release_compound_path_for_multi_subpath_paths() {
     let st = app.session.active().unwrap();
     assert_eq!(st.selection.objects.len(), 2, "releasing splits into two independent objects");
 }
+
+#[test]
+fn hover_outline_and_task_bar_colors_reuse_cached_results() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 100, "height": 80})).unwrap();
+
+    assert!(app.canvas.task_bar_colors.is_none());
+    let _ = offer(&mut app);
+    let st = app.session.active().unwrap();
+    assert_eq!(app.canvas.task_bar_colors, Some(((st.uid, st.revision), true)));
+
+    app.run("select.none", json!({})).unwrap();
+    let pt = Point::new(80.0, 80.0);
+    assert!(app.canvas.hover_outline.is_none());
+    let first = super::selection::hover_target(&mut app, "selection", pt, Mods::default(), 1.0, true).unwrap();
+    assert!(app.canvas.hover_outline.is_some());
+    let second = super::selection::hover_target(&mut app, "selection", pt, Mods::default(), 1.0, true).unwrap();
+    assert_eq!(first.color, second.color);
+    assert_eq!(first.path.bounding_box(), second.path.bounding_box());
+}
+
+#[test]
+fn web_interactive_preview_scales_heavy_drag_and_restores_on_release() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true;
+    app.canvas.waits_for_still = true;
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| show(app, ui));
+        out.textures_delta.clear();
+    };
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![]);
+    let full_ppp = app.canvas.key.as_ref().unwrap().ppp;
+    app.canvas.last_ms = 20.0;
+
+    let xf = app.canvas_view().unwrap();
+    let p0 = xf.to_screen(Point::new(200.0, 150.0));
+    let p1 = xf.to_screen(Point::new(240.0, 180.0));
+    let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+    frame(&mut app, vec![egui::Event::PointerMoved(p0)]);
+    frame(&mut app, vec![btn(p0, true)]);
+    frame(&mut app, vec![egui::Event::PointerMoved(p1)]);
+    assert!(app.session.in_interaction(), "dragging should hold an active interaction");
+    let drag_ppp = app.canvas.key.as_ref().unwrap().ppp;
+    assert!(drag_ppp < full_ppp, "expected downscaled interactive preview ppp < {full_ppp}, got {drag_ppp}");
+
+    frame(&mut app, vec![btn(p1, false)]);
+    let released_ppp = app.canvas.key.as_ref().unwrap().ppp;
+    assert!((released_ppp - full_ppp).abs() < 1e-4, "expected full ppp {full_ppp} restored after release, got {released_ppp}");
+}

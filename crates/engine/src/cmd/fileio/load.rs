@@ -1035,12 +1035,8 @@ fn open_loaded(
         st.mark_unsaved();
     }
     if (format.raster || format.id == "pcraft")
-        && let Some(only) = st
-            .doc
-            .layers
-            .first()
-            .filter(|_| st.doc.layers.len() == 1)
-            .and_then(|l| l.children().filter(|c| c.len() == 1).map(|c| &c[0]))
+        && let Some(only) =
+            st.doc.layers.first().filter(|_| st.doc.layers.len() == 1).and_then(|l| l.children().filter(|c| c.len() == 1).map(|c| &c[0]))
     {
         st.selection.set([only.id]);
     }

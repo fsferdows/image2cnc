@@ -401,10 +401,7 @@ fn gcode_export_writes_ready_to_run_cnc_toolpath_and_blocks_unknown_key() {
     let mut s = session(100.0, 100.0, 1);
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap();
     let res = s
-        .execute(
-            "document.export",
-            &json!({"format": "gcode", "cncPreset": "mach3", "gcodeUnit": "mm", "cutDepth": 2.0, "passDepth": 1.0}),
-        )
+        .execute("document.export", &json!({"format": "gcode", "cncPreset": "mach3", "gcodeUnit": "mm", "cutDepth": 2.0, "passDepth": 1.0}))
         .unwrap();
     let gcode = String::from_utf8(b64(&res)).unwrap();
     assert!(gcode.contains("G21 G90 G17"), "{gcode}");

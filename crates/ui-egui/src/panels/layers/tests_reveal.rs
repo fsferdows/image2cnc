@@ -973,3 +973,19 @@ fn a_canvas_selection_reveals_its_active_layer() {
     st.layers_reveal = Some(LayersReveal::Current(bottom_layer));
     assert_eq!(reveal_for(&mut app), None, "a highlighted row keeps the view");
 }
+
+/// Creating a new sublayer stays enabled when an interior Layer node is isolated even if `active_layer`
+/// still points to an outer layer.
+#[test]
+fn new_sublayer_stays_enabled_when_isolating_a_layer() {
+    let (app, [layer, sub, ..]) = nested();
+    let mut app = crate::testing::windowed(app);
+    app.session.active_mut().unwrap().active_layer = Some(layer);
+    app.session.execute("object.isolate", &json!({"id": sub.0})).unwrap();
+    let st = app.session.active().unwrap();
+    assert!(!controls::new_layer_unlisted(st, true, false), "Create New Sublayer must stay enabled when isolating a Layer");
+    app.run("ui.newLayer", json!({"sublayer": true})).unwrap();
+    assert!(app.any_dialog_open(), "New Sublayer dialog opens inside isolated sublayer");
+    let created = NodeId(app.session.execute("layer.newSublayer", &json!({"name": "Isolated Sub"})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(app.session.active().unwrap().doc.parent_of(created), Some(sub));
+}

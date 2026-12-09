@@ -3,8 +3,8 @@
 
 use serde_json::Value;
 use vectorcraft_cad::gcode::{
-    CUT_DEPTH_RANGE, DEFAULT_TOLERANCE, FEED_RANGE, GCodeOptions, GCodePreset, GCodeUnit, MAX_SPINDLE_SPEED, Origin, PASS_DEPTH_RANGE,
-    SAFE_Z_RANGE, TOLERANCE_RANGE, check_options, export_regions,
+    CUT_DEPTH_RANGE, DEFAULT_TOLERANCE, FEED_RANGE, GCodeOptions, GCodePreset, GCodeUnit, MAX_SPINDLE_SPEED, Origin, PASS_DEPTH_RANGE, SAFE_Z_RANGE,
+    TOLERANCE_RANGE, check_options, export_regions,
 };
 use vectorcraft_doc::Document;
 use vectorcraft_geom::Rect;
@@ -24,12 +24,7 @@ pub const OPTIONS: &[FormatOption] = &[
     },
     FormatOption { name: "gcodeUnit", ty: "string", default: "\"mm\"", description: "Output coordinate units: mm (G21) or in (G20)" },
     FormatOption { name: "origin", ty: "string", default: "\"bottomLeft\"", description: "Origin on the artboard: bottomLeft or center" },
-    FormatOption {
-        name: "curveTolerance",
-        ty: "number",
-        default: "0.1",
-        description: "Maximum curve flattening distance, in points (0.01 to 10)",
-    },
+    FormatOption { name: "curveTolerance", ty: "number", default: "0.1", description: "Maximum curve flattening distance, in points (0.01 to 10)" },
     FormatOption { name: "safeZ", ty: "number", default: "5", description: "Clearance height above Z=0 for rapid moves (0.1 to 500)" },
     FormatOption { name: "cutDepth", ty: "number", default: "1", description: "Total cutting depth below Z=0 (positive value, 0 to 500)" },
     FormatOption { name: "passDepth", ty: "number", default: "1", description: "Maximum stepdown per pass (0.01 to 500)" },
@@ -49,8 +44,7 @@ pub const OPTIONS: &[FormatOption] = &[
 pub fn options(p: &Value) -> Result<GCodeOptions> {
     let mut o = GCodeOptions::default();
     if let Some(s) = text_param(p, "cncPreset", C)? {
-        o.preset = GCodePreset::from_id(s)
-            .ok_or_else(|| bad(C, "`cncPreset` must be `standard`, `mach3`, `ncstudio`, or `grblLaser`"))?;
+        o.preset = GCodePreset::from_id(s).ok_or_else(|| bad(C, "`cncPreset` must be `standard`, `mach3`, `ncstudio`, or `grblLaser`"))?;
     }
     if let Some(s) = text_param(p, "gcodeUnit", C)? {
         o.unit = GCodeUnit::from_id(s).ok_or_else(|| bad(C, "`gcodeUnit` must be `mm` or `in`"))?;
@@ -115,11 +109,7 @@ fn check_engine(doc: &Document, p: &Value) -> Result<()> {
 
 /// Preferred file extension (`nc`, `tap`, `mmg`, `gcode`) for `p`'s `cncPreset`.
 pub fn extension_for(p: &Value) -> &'static str {
-    p.get("cncPreset")
-        .and_then(Value::as_str)
-        .and_then(GCodePreset::from_id)
-        .unwrap_or_default()
-        .extension()
+    p.get("cncPreset").and_then(Value::as_str).and_then(GCodePreset::from_id).unwrap_or_default().extension()
 }
 
 fn boards(doc: &Document, p: &Value, use_artboards: Option<bool>) -> Result<(Vec<usize>, Vec<Rect>)> {

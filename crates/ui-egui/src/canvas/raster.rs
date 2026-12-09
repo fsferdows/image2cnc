@@ -303,6 +303,17 @@ pub(super) fn upload(app: &mut VectorcraftApp, ctx: &egui::Context, img: vectorc
     }
 }
 
+/// Pixel dimensions of a logical canvas `size` scaled by `ppp`, clamped for `Renderer::render_as`.
+fn raster_size(size: egui::Vec2, ppp: f32) -> (u32, u32) {
+    (((size.x * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX)), ((size.y * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX)))
+}
+
+/// Reduced raster density used on the single-threaded web build during heavy active interactions
+/// when a whole-frame redraw would exceed interactive frame budget.
+fn interactive_preview_ppp(full_ppp: f32) -> f32 {
+    if full_ppp > 1.25 { (full_ppp * 0.65).max(1.0) } else { (full_ppp * 0.75).max(0.75) }
+}
+
 /// The device pixels a point that the art's frame of a canvas `size` points across renders at:
 /// the display's `ppp`, lowered when a side of the frame would be more than `max_side` pixels, the
 /// largest texture side the display supports (egui's `max_texture_side`). The frame is then drawn
@@ -356,21 +367,24 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     let (doc, effects, mask_view) = (st.doc.clone(), st.plugin_effects.clone(), st.shown_mask());
     let device_ppp = ui.ctx().pixels_per_point();
     let max_side = ui.ctx().input(|i| i.max_texture_side);
-    let ppp = frame_ppp(rect.size(), device_ppp, max_side);
-    // Match Renderer::render_as before recording the cache extent or building its view.
-    let (w, h) = (
-        ((rect.width() * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX)),
-        ((rect.height() * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX)),
-    );
+    let full_ppp = frame_ppp(rect.size(), device_ppp, max_side);
+    let preview_ppp = interactive_preview_ppp(full_ppp);
     // View › Pixel Preview: the art as it rasterizes, one pixel per point, while a document pixel
     // is bigger than a screen pixel (below that the screen render already shows it).
     let pixel = (app.ui.view.pixel_preview && view.zoom * device_ppp as f64 > 1.0).then(|| pixel_region(&view, max_side)).flatten();
+    let in_preview = app.canvas.waits_for_still
+        && pixel.is_none()
+        && st.interaction.is_some()
+        && preview_ppp < full_ppp - 1e-4
+        && app.canvas.key.as_ref().is_some_and(|k| (k.ppp - preview_ppp).abs() < 1e-4);
+    let mut ppp = if in_preview { preview_ppp } else { full_ppp };
+    let (mut w, mut h) = raster_size(rect.size(), ppp);
     // File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview: off, images show
     // their pixels as they rasterize, hard-edged.
     let smooth_images = pixel.is_none() || app.session.prefs.anti_aliased_bitmaps;
     let plugins = plugin_key(&mut app.canvas.plugin_keys, &app.session, st);
     let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
-    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, plugins, placed));
+    let mut key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, plugins, placed));
     // Placed documents' bitmaps are being made: draw again when they are ready.
     if vectorcraft_render::placed_document::busy() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
@@ -402,9 +416,30 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
         !waiting
     });
     if wait.is_none() && (!same_frame || app.canvas.texture.is_none() || settle) {
-        let (fw, fh, frame) = frame_view(pixel, (w, h), &view, ppp);
-        let opts = frame_options(app, &key, mask_view, smooth_images);
-        draw_frame(app, ui, Frame { key: &key, doc: &doc, effects: &effects, size: (fw, fh), view: frame, opts, pixel });
+        let (mut fw, mut fh, mut frame) = frame_view(pixel, (w, h), &view, ppp);
+        let mut opts = frame_options(app, &key, mask_view, smooth_images);
+        let mut pre_changed = None;
+        if !in_preview
+            && app.canvas.waits_for_still
+            && key.pixel.is_none()
+            && key.interacting
+            && preview_ppp < full_ppp - 1e-4
+            && app.canvas.last_ms > 10.0
+        {
+            let full_changed = changed_pixels(app, &key, &doc, &opts, frame, fw, fh);
+            if full_changed.is_none() {
+                app.canvas.renderer.finish_measurement_only();
+                ppp = preview_ppp;
+                (w, h) = raster_size(rect.size(), ppp);
+                (key.w, key.h, key.ppp) = (w, h, ppp);
+                (fw, fh, frame) = frame_view(pixel, (w, h), &view, ppp);
+                opts = frame_options(app, &key, mask_view, smooth_images);
+                pre_changed = Some(None);
+            } else {
+                pre_changed = Some(full_changed);
+            }
+        }
+        draw_frame_with(app, ui, Frame { key: &key, doc: &doc, effects: &effects, size: (fw, fh), view: frame, opts, pixel }, pre_changed);
     }
     report_deferred(app, &effects);
     // The status bar reports each image that a renderer (this thread's or the worker's) could not
@@ -855,7 +890,7 @@ fn edit_in_frame_shown(
     }
 }
 
-fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
+fn draw_frame_with(app: &mut VectorcraftApp, ui: &Ui, frame: Frame, pre_changed: Option<Option<Option<[u32; 4]>>>) {
     let Frame { key, doc, effects, size: (w, h), view, opts, pixel } = frame;
     // Frames that would be slow on this thread (the last one took over 8 ms) go
     // to the worker. An interaction's frames stay on the worker once it drew the frame shown:
@@ -873,7 +908,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     // artboards show meanwhile.
     let first = app.canvas.texture.is_none() || !same_doc;
     let heavy = first || app.canvas.last_ms > 8.0 || settling || staying;
-    let changed = changed_pixels(app, key, doc, &opts, view, w, h);
+    let changed = pre_changed.unwrap_or_else(|| changed_pixels(app, key, doc, &opts, view, w, h));
     // A new view can copy from the worker's last frame. The frame shown asked for again renders
     // whole. The worker keeps either one for the next pan to copy from.
     let may_copy = app.canvas.key.as_ref() != Some(key);

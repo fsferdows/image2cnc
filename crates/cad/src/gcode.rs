@@ -226,10 +226,7 @@ pub fn check_options(opts: &GCodeOptions) -> Result<(), String> {
 
 /// Exports `doc` within `opts.region` as a CNC G-Code file.
 pub fn export(doc: &Document, opts: &GCodeOptions) -> Result<GCodeOutput, String> {
-    export_regions(doc, opts, &[opts.region])?
-        .into_iter()
-        .next()
-        .ok_or_else(|| "no region to export".into())
+    export_regions(doc, opts, &[opts.region])?.into_iter().next().ok_or_else(|| "no region to export".into())
 }
 
 /// Exports one G-Code file per region in `regions` with a single document effect-bake pass.
@@ -439,11 +436,7 @@ mod tests {
             let n = Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0));
             doc.insert(Some(layer), usize::MAX, n).unwrap();
         }
-        let opts = GCodeOptions {
-            region: doc.artboards[0].rect,
-            inside_first: true,
-            ..GCodeOptions::default()
-        };
+        let opts = GCodeOptions { region: doc.artboards[0].rect, inside_first: true, ..GCodeOptions::default() };
         let text = String::from_utf8(export(&doc, &opts).unwrap().bytes).unwrap();
         let inner_pos = text.find("X12.347").unwrap();
         let outer_pos = text.find("X3.528").unwrap();
@@ -462,12 +455,7 @@ mod tests {
         let text = String::from_utf8(
             export(
                 &doc,
-                &GCodeOptions {
-                    preset: GCodePreset::GrblLaser,
-                    spindle_speed: 800,
-                    region: doc.artboards[0].rect,
-                    ..GCodeOptions::default()
-                },
+                &GCodeOptions { preset: GCodePreset::GrblLaser, spindle_speed: 800, region: doc.artboards[0].rect, ..GCodeOptions::default() },
             )
             .unwrap()
             .bytes,

@@ -74,11 +74,31 @@ pub(crate) struct Anchors {
 }
 
 /// The outline of the object under the pointer and its layer colour.
-pub(super) struct Hovered {
+#[derive(Clone)]
+pub(crate) struct Hovered {
     /// The object's outline, in document units.
     pub path: BezPath,
     /// The object's layer colour.
     pub color: Color32,
+}
+
+/// Cache key for selection-tool [`hover_target`] queries so unchanged hover frames skip spatial
+/// hit-testing and outline construction.
+#[derive(Clone, PartialEq)]
+pub(crate) struct HoverOutlineKey {
+    tool: String,
+    at: Point,
+    uid: u64,
+    revision: u64,
+    isolation: Option<NodeId>,
+    selection: vectorcraft_doc::Selection,
+    zoom: f64,
+    tol: f64,
+    path_only: bool,
+    type_path_only: bool,
+    guides_shown: bool,
+    outline_view: bool,
+    hides: ViewHides,
 }
 
 /// The dots of the selection: where each is, in document units, and its layer colour.
@@ -437,8 +457,55 @@ pub(super) fn hover_target(app: &mut VectorcraftApp, tool: &str, at: Point, held
     if tool == "eyedropper" {
         return eyedropper_hover(app, at, held, still);
     }
+    let (view, prefs) = (&app.ui.view, &app.session.prefs);
+    if !still || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
+        return None;
+    }
+    if app.session.tool_busy() || !matches!(tool, "selection" | "directSelection" | "groupSelection") {
+        return None;
+    }
+    let hides = ViewHides::of(app);
+    let tol = prefs.selection_tolerance;
+    let path_only = prefs.object_selection_by_path_only;
+    let type_path_only = prefs.type_selection_by_path_only;
+    let guides_shown = view.guides_shown();
+    let outline_view = app.outline_view();
     let st = app.session.active()?;
-    hover(app, st, tool, at, zoom, still)
+    if let Some((k, cached)) = &app.canvas.hover_outline
+        && k.at == at
+        && k.uid == st.uid
+        && k.revision == st.revision
+        && k.isolation == st.isolation
+        && k.zoom == zoom
+        && k.tol == tol
+        && k.path_only == path_only
+        && k.type_path_only == type_path_only
+        && k.guides_shown == guides_shown
+        && k.outline_view == outline_view
+        && k.hides == hides
+        && k.tool == tool
+        && k.selection == st.selection
+    {
+        return cached.clone();
+    }
+    let key = HoverOutlineKey {
+        tool: tool.to_string(),
+        at,
+        uid: st.uid,
+        revision: st.revision,
+        isolation: st.isolation,
+        selection: st.selection.clone(),
+        zoom,
+        tol,
+        path_only,
+        type_path_only,
+        guides_shown,
+        outline_view,
+        hides,
+    };
+    let hovered = hover(app, st, tool, at, zoom, still);
+    app.canvas.hover_outline = Some((key, hovered.clone()));
+    hovered
 }
 
 /// The outline of the object the Eyedropper's click at `at` with `mods` would act on
@@ -650,15 +717,7 @@ const ANCHOR_TOOL_OVERLAY_LIMIT: usize = 512;
 fn is_anchor_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "directSelection"
-            | "groupSelection"
-            | "lasso"
-            | "pen"
-            | "addAnchor"
-            | "deleteAnchor"
-            | "convertAnchor"
-            | "curvature"
-            | "anchorPoint"
+        "directSelection" | "groupSelection" | "lasso" | "pen" | "addAnchor" | "deleteAnchor" | "convertAnchor" | "curvature" | "anchorPoint"
     )
 }
 

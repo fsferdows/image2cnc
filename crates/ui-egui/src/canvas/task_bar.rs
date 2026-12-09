@@ -102,6 +102,19 @@ fn shape_tool_on_shape(app: &VectorcraftApp) -> bool {
         })
 }
 
+/// Memoize a document/selection predicate `check` against `(st.uid, st.revision)`.
+fn memo_doc(memo: &mut Memo, st: &vectorcraft_engine::DocState, check: impl FnOnce() -> bool) -> bool {
+    let key = (st.uid, st.revision);
+    if let Some((k, found)) = *memo
+        && k == key
+    {
+        return found;
+    }
+    let found = check();
+    *memo = Some((key, found));
+    found
+}
+
 /// Whether the Smooth tool is in use with a selected path it can smooth
 /// ([`vectorcraft_tools::draw2::can_smooth`]). The answer is kept in `memo` for the document's
 /// revision, which moves with every change of the document or the selection, so an unchanged
@@ -111,15 +124,7 @@ fn smooth_tool_on_paths(app: &VectorcraftApp, memo: &mut Memo) -> bool {
         return false;
     }
     let Some(st) = app.session.active() else { return false };
-    let key = (st.uid, st.revision);
-    if let Some((k, found)) = *memo
-        && k == key
-    {
-        return found;
-    }
-    let found = vectorcraft_tools::draw2::can_smooth(&st.doc, &st.selection);
-    *memo = Some((key, found));
-    found
+    memo_doc(memo, st, || vectorcraft_tools::draw2::can_smooth(&st.doc, &st.selection))
 }
 
 /// Whether the selection holds images together with other objects, for which the bar offers Make
@@ -127,23 +132,22 @@ fn smooth_tool_on_paths(app: &VectorcraftApp, memo: &mut Memo) -> bool {
 /// with no object counts as not an image). The walk stops once it has seen both. The answer is kept
 /// in `memo` for the document's revision, as [`smooth_tool_on_paths`] keeps its own.
 pub(crate) fn images_with_other_art(st: &vectorcraft_engine::DocState, memo: &mut Memo) -> bool {
-    let key = (st.uid, st.revision);
-    if let Some((k, found)) = *memo
-        && k == key
-    {
-        return found;
-    }
-    let (mut image, mut other) = (false, false);
-    let found = st.selection.objects.iter().any(|id| {
-        if st.doc.node(*id).is_some_and(|o| matches!(o.kind, NodeKind::Image(_))) {
-            image = true;
-        } else {
-            other = true;
-        }
-        image && other
-    });
-    *memo = Some((key, found));
-    found
+    memo_doc(memo, st, || {
+        let (mut image, mut other) = (false, false);
+        st.selection.objects.iter().any(|id| {
+            if st.doc.node(*id).is_some_and(|o| matches!(o.kind, NodeKind::Image(_))) {
+                image = true;
+            } else {
+                other = true;
+            }
+            image && other
+        })
+    })
+}
+
+/// Memoized [`has_colors`] check keyed on `(st.uid, st.revision)` for the Contextual Task Bar.
+fn has_colors_memo(st: &vectorcraft_engine::DocState, memo: &mut Memo) -> bool {
+    memo_doc(memo, st, || has_colors(&st.doc, &st.selection.objects))
 }
 
 /// Whether the bar shows its blank canvas actions, Draw (Pencil) and Place Image: a selection tool is
@@ -213,7 +217,7 @@ fn task_bar_shows_type(app: &VectorcraftApp) -> bool {
 /// On a blank canvas, a document with no artwork and a selection tool in use, it offers Draw (Pencil)
 /// and Place Image. More › Bar Actions turns each action and chip off; the bar leaves out the ones
 /// that are off. `None` where the bar is not shown.
-fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -> Option<Offer> {
+fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo, colors_memo: &mut Memo) -> Option<Offer> {
     let on_artboards = app.session.tool_id() == "artboard";
     // Text added with a Type tool shows its formatting controls, as the help page describes
     // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/contextual-task-bar-overview.html>).
@@ -387,7 +391,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         }
         items.push((tl!("Duplicate"), "copy", "edit.duplicate", none()));
     }
-    let colored = has_colors(&st.doc, &st.selection.objects);
+    let colored = has_colors_memo(st, colors_memo);
     // The selected objects' Fill, Stroke, Recolor Artwork (when they have colours to recolour) and
     // Lock (a basic shape's properties instead), left out with the Artboard tool and on a blank
     // canvas, which have no selected objects. A Type tool's bar has the Fill alone. A basic shape
@@ -425,10 +429,11 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
 /// What the bar offers and where it hangs, for this canvas view; `None` where it shows no bar.
 pub(crate) fn offered(app: &mut VectorcraftApp) -> Option<Offer> {
     let view = app.canvas_view()?;
-    let (mut images, mut smooth) = (app.canvas.images_with_other_art, app.canvas.smooth_paths);
-    let offer = offer(app, &mut images, &mut smooth);
+    let (mut images, mut smooth, mut colors) = (app.canvas.images_with_other_art, app.canvas.smooth_paths, app.canvas.task_bar_colors);
+    let offer = offer(app, &mut images, &mut smooth, &mut colors);
     app.canvas.images_with_other_art = images;
     app.canvas.smooth_paths = smooth;
+    app.canvas.task_bar_colors = colors;
     let mut offer = offer?;
     let on_artboards = app.session.tool_id() == "artboard";
     let blank = !on_artboards && blank_canvas(app);
@@ -440,8 +445,8 @@ pub(crate) fn offered(app: &mut VectorcraftApp) -> Option<Offer> {
 /// it shows, and Reset Bar Actions is enabled while any is off. The commands are the ones `window.taskBar.actions`
 /// and `window.taskBar.resetActions` run.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    let (mut images, mut smooth) = (app.canvas.images_with_other_art, app.canvas.smooth_paths);
-    for (label, id, shown) in offer(app, &mut images, &mut smooth).into_iter().flat_map(|o| o.listed) {
+    let (mut images, mut smooth, mut colors) = (app.canvas.images_with_other_art, app.canvas.smooth_paths, app.canvas.task_bar_colors);
+    for (label, id, shown) in offer(app, &mut images, &mut smooth, &mut colors).into_iter().flat_map(|o| o.listed) {
         if let Some(id) = id {
             let command = CommandRef::with_params("window.taskBar.actions", json!({ "action": id }));
             states.set(command, CommandState::new().title(bar_action_name(label)).checked(shown));

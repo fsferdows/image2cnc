@@ -1,7 +1,7 @@
 use super::super::unique_name;
 use super::{
-    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, gcode, hpgl, json, metafile, native, pdf, screens, svg, text,
-    unsupported,
+    Result, Session, TEMPLATE_FORMATS, UNSUPPORTED, Unsupported, Value, bad, cmx, dxf, eps, gcode, hpgl, json, metafile, native, pdf, screens, svg,
+    text, unsupported,
 };
 
 /// One option a format's encoder reads from the export params.

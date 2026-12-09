@@ -133,6 +133,8 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                     log::info!("vectorcraft-web: wgpu backend {:?}", rs.adapter.get_info().backend);
                     let (loss, ctx) = (loss.clone(), ctx.clone());
                     rs.device.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));
+                } else {
+                    log::info!("vectorcraft-web: WebGL backend");
                 }
                 host.pasted.borrow_mut().ctx = Some(ctx.clone());
                 *host.ctx.borrow_mut() = Some(ctx.clone());
@@ -195,13 +197,21 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
     }
 }
 
-/// The runner's options: wgpu (WebGPU where available, else WebGL2; `?webgl` forces WebGL2).
+/// The runner's options: WebGL2 via `glow` by default (`dithering` off to avoid extra fragment
+/// work on integrated or software GPUs); `?webgpu` opts into WebGPU with low-power adapter
+/// preference, and `?webgl` keeps WebGL2.
 fn web_options() -> eframe::WebOptions {
-    let mut options = eframe::WebOptions::default();
-    if query().contains("webgl")
-        && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
-    {
-        create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+    let mut options = eframe::WebOptions {
+        dithering: false,
+        renderer: eframe::Renderer::Glow,
+        webgl_context_option: eframe::WebGlContextOption::BestFirst,
+        ..Default::default()
+    };
+    if query().contains("webgpu") {
+        options.renderer = eframe::Renderer::Wgpu;
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
+            create.power_preference = eframe::wgpu::PowerPreference::LowPower;
+        }
     }
     options
 }

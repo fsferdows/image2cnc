@@ -86,19 +86,25 @@ impl BridgeCtx<'_> {
         let [n_l, n_r, n_u, n_d] = n;
         let i = self.idx(x, y);
         let corners = [
-            (n_l, n_u, x > 0 && y > 0, x.wrapping_sub(1), y.wrapping_sub(1)),
-            (n_r, n_u, x + 1 < self.w && y > 0, x + 1, y.wrapping_sub(1)),
-            (n_l, n_d, x > 0 && y + 1 < self.h, x.wrapping_sub(1), y + 1),
-            (n_r, n_d, x + 1 < self.w && y + 1 < self.h, x + 1, y + 1),
+            (n_l, x.wrapping_sub(1), n_u, y.wrapping_sub(1), x > 0 && y > 0, x.wrapping_sub(1), y.wrapping_sub(1)),
+            (n_r, x + 1, n_u, y.wrapping_sub(1), x + 1 < self.w && y > 0, x + 1, y.wrapping_sub(1)),
+            (n_l, x.wrapping_sub(1), n_d, y + 1, x > 0 && y + 1 < self.h, x.wrapping_sub(1), y + 1),
+            (n_r, x + 1, n_d, y + 1, x + 1 < self.w && y + 1 < self.h, x + 1, y + 1),
         ];
-        for (h_nb, v_nb, ok, ox, oy) in corners {
+        for (h_nb, hx, v_nb, vy, ok, ox, oy) in corners {
             let (Some(fh), Some(fv)) = (h_nb, v_nb) else { continue };
             if !ok || fh != fv || self.snap[self.idx(ox, oy)] == fh {
                 continue;
             }
+            // Bridge only thin stroke tips diagonally so narrow white slits inside solid shapes never pinch shut.
+            let h_thin = self.is_thin_tip(hx, y, fh, true) || self.is_thin_tip(hx, y, fh, false);
+            let v_thin = self.is_thin_tip(x, vy, fh, true) || self.is_thin_tip(x, vy, fh, false);
+            if !(h_thin && v_thin) {
+                continue;
+            }
             let Some(&fg_rgb) = self.eff.get(fh as usize) else { continue };
             let s_here = self.share(i, fg_rgb);
-            if s_here < 0.22 {
+            if s_here < 0.34 {
                 continue;
             }
             let s_opp = self.share(self.idx(ox, oy), fg_rgb);
@@ -126,7 +132,7 @@ impl BridgeCtx<'_> {
             let s_here = self.share(i, fg_rgb);
             let s_up = self.share(self.idx(x, y - 1), fg_rgb);
             let s_dn = self.share(self.idx(x, y + 1), fg_rgb);
-            if s_here >= 0.25 && s_here >= s_up + 0.12 && s_here >= s_dn + 0.12 {
+            if s_here >= 0.33 && s_here >= s_up + 0.12 && s_here >= s_dn + 0.12 {
                 return Some(fl);
             }
         }
@@ -143,7 +149,7 @@ impl BridgeCtx<'_> {
             let s_here = self.share(i, fg_rgb);
             let s_lt = self.share(self.idx(x - 1, y), fg_rgb);
             let s_rt = self.share(self.idx(x + 1, y), fg_rgb);
-            if s_here >= 0.25 && s_here >= s_lt + 0.12 && s_here >= s_rt + 0.12 {
+            if s_here >= 0.33 && s_here >= s_lt + 0.12 && s_here >= s_rt + 0.12 {
                 return Some(fu);
             }
         }

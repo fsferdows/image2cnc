@@ -1763,12 +1763,12 @@ pub(crate) fn is_threadable(n: &vectorcraft_doc::Node) -> bool {
 }
 
 /// Does a double-click or the Control bar's Isolate Selected Object button isolate an object of
-/// this kind? A group, a compound path or a single path, image, mesh or placed file does. Blends,
-/// envelopes, repeats and symbol instances do not; they have editing modes of their own (a
-/// repeat's is isolation of the repeat itself, to edit its source art).
+/// this kind? A layer/sublayer, group, compound path or a single path, image, mesh or placed file
+/// does. Blends, envelopes, repeats and symbol instances do not; they have editing modes of their
+/// own (a repeat's is isolation of the repeat itself, to edit its source art).
 pub fn isolates(kind: &vectorcraft_doc::NodeKind) -> bool {
     use vectorcraft_doc::NodeKind as K;
-    matches!(kind, K::Group { .. } | K::Compound { .. } | K::Path { .. } | K::Image(_) | K::Mesh(_) | K::PlacedDocument(_))
+    matches!(kind, K::Layer { .. } | K::Group { .. } | K::Compound { .. } | K::Path { .. } | K::Image(_) | K::Mesh(_) | K::PlacedDocument(_))
 }
 
 /// A Cmd/Ctrl+Shift double-click at `p` with a selection tool releases the guide there: the ruler

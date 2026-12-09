@@ -89,11 +89,8 @@ fn trace_expand_release_cut_and_move_without_shape_distortion() {
     assert_eq!(halves.len(), 2);
 
     // Move the right half +25 px right via object.transform and verify exact rigid translation.
-    let right_id = halves
-        .iter()
-        .copied()
-        .max_by(|a, b| path_of(&s2, *a).bounds().unwrap().x0.total_cmp(&path_of(&s2, *b).bounds().unwrap().x0))
-        .unwrap();
+    let right_id =
+        halves.iter().copied().max_by(|a, b| path_of(&s2, *a).bounds().unwrap().x0.total_cmp(&path_of(&s2, *b).bounds().unwrap().x0)).unwrap();
     let before = path_of(&s2, right_id);
     s2.execute("select.set", &json!({"ids": [right_id.0]})).unwrap();
     s2.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 25, 0]})).unwrap();

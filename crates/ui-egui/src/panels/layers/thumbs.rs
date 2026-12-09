@@ -26,15 +26,28 @@ pub(crate) struct NodeThumb {
     pub node: NodeId,
 }
 
+/// Thumbnail store options: cap synchronous UI-thread renders per frame on the web so opening or
+/// scrolling large traced layer trees does not stall the single-threaded browser UI.
+fn thumb_store_options() -> ThumbnailOptions {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ThumbnailOptions::new().renders_per_pass(4)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ThumbnailOptions::new()
+    }
+}
+
 /// The thumbnails of one document's Layers panel, one store for each document: node ids repeat across
 /// documents, and a key shared by two would show one document's picture for the other's row.
 pub(crate) fn layer_thumbnails(ctx: &egui::Context, uid: u64) -> Thumbnails<LayerThumb<RowId>> {
-    Thumbnails::in_context(ctx, ("vc-layer-thumbs", uid), ThumbnailOptions::new())
+    Thumbnails::in_context(ctx, ("vc-layer-thumbs", uid), thumb_store_options())
 }
 
 /// The thumbnails of the Links panel's rows, for every document.
 pub(crate) fn link_thumbnails(ctx: &egui::Context) -> Thumbnails<NodeThumb> {
-    Thumbnails::in_context(ctx, "vc-link-thumbs", ThumbnailOptions::new())
+    Thumbnails::in_context(ctx, "vc-link-thumbs", thumb_store_options())
 }
 
 /// Forget every thumbnail of document `uid`'s Layers panel, when it closes.

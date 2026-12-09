@@ -20,10 +20,7 @@ fn export_as_gcode_shows_options_writes_toolpath_and_remembers_preset() {
     confirm(&mut app);
     assert_eq!(kind(&app).as_deref(), Some("gcodeOptions"));
     let d = fields(&app);
-    assert_eq!(
-        (text(&d, "cncPreset"), text(&d, "gcodeUnit"), text(&d, "origin")),
-        ("standard".into(), "mm".into(), "bottomLeft".into())
-    );
+    assert_eq!((text(&d, "cncPreset"), text(&d, "gcodeUnit"), text(&d, "origin")), ("standard".into(), "mm".into(), "bottomLeft".into()));
     confirm(&mut app);
     assert!(kind(&app).is_none());
     assert_eq!(names(&written), ["/out/Untitled-1.nc"]);

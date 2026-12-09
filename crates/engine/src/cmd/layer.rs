@@ -599,13 +599,19 @@ fn new_layer(s: &mut Session, p: &Value) -> Result<Value> {
 fn new_sublayer(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.newSublayer";
     let st = s.doc()?;
-    let row = st.highlighted_rows().last().and_then(|r| st.doc.layer_containing(*r));
+    let iso = st.isolation.filter(|i| st.doc.node(*i).is_some());
+    let in_iso = |id: NodeId| iso.is_none_or(|root| st.doc.ancestry(id).is_some_and(|a| a.contains(&root)));
+    let row = st.highlighted_rows().last().and_then(|r| st.doc.layer_containing(*r)).filter(|id| in_iso(*id));
     // A `parent` given is used as given: one that isn't an object id fails (#785).
     let given = match p.get("parent").filter(|v| !v.is_null()) {
         Some(v) => Some(checked_id(s, v, C)?),
         None => None,
     };
-    let parent = given.or(row).or(st.current_layer()).ok_or_else(|| bad(C, "no parent layer"))?;
+    let parent = given
+        .or(row)
+        .or_else(|| st.current_layer().filter(|id| in_iso(*id)))
+        .or_else(|| iso.and_then(|id| st.doc.layer_containing(id)).filter(|id| in_iso(*id)))
+        .ok_or_else(|| bad(C, "no parent layer"))?;
     if !st.doc.node(parent).is_some_and(Node::is_layer) {
         return Err(bad(C, "the parent must be a layer or sublayer"));
     }

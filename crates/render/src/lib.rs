@@ -141,8 +141,8 @@ pub struct Renderer {
     /// Opacity folded into paint alpha for the leaf being drawn (avoids a compositing layer).
     alpha: f32,
     /// The contexts kept for the next frames, with the threads they draw on, the last used last: a
-    /// frame of the size of one reuses it instead of making a context and its threads. Two are
-    /// kept, so a view's frames and the parts of them drawn again ([`changed`]) each keep theirs.
+    /// frame of the size of one reuses it instead of making a context and its threads. Up to three
+    /// are kept, so a view's frames, partial patches, and node/thumbnail scratch work each keep theirs.
     contexts: Vec<(u16, RenderContext)>,
     resources: Resources,
     /// Statistics of the last frame.

@@ -318,16 +318,31 @@ impl Renderer {
     /// Draw frame `f` (`w`×`h` pixels): the artboards and the page's art, then the background
     /// under them. The art blends only with itself, as it does on the canvas, where the paper is
     /// drawn apart from it: a Screen glow on the bare page stays visible on a white background (#6125).
-    fn draw_frame(&mut self, f: &Frame, w: u16, h: u16) -> Vec<u8> {
-        let (threads, opts) = (self.threads, f.opts);
+    /// Pop a matching cached [`RenderContext`] for `(threads, w, h)` or create a fresh one.
+    fn take_context(&mut self, threads: u16, w: u16, h: u16) -> RenderContext {
         let kept = self.contexts.iter().position(|(t, c)| *t == threads && c.width() == w && c.height() == h);
-        let mut ctx = match kept.map(|i| self.contexts.remove(i)) {
+        match kept.map(|i| self.contexts.remove(i)) {
             Some((_, mut c)) => {
                 c.reset();
                 c
             }
+            None if threads == 0 => single_threaded_context(w, h),
             None => RenderContext::new_with(w, h, vello_cpu::RenderSettings { num_threads: threads, ..Default::default() }),
-        };
+        }
+    }
+
+    /// Return a finished [`RenderContext`] to the cache, keeping slots for main frame, partial
+    /// patch, and node/thumbnail scratch work.
+    fn keep_context(&mut self, threads: u16, ctx: RenderContext) {
+        self.contexts.push((threads, ctx));
+        if self.contexts.len() > 3 {
+            self.contexts.remove(0);
+        }
+    }
+
+    fn draw_frame(&mut self, f: &Frame, w: u16, h: u16) -> Vec<u8> {
+        let (threads, opts) = (self.threads, f.opts);
+        let mut ctx = self.take_context(threads, w, h);
         // `reset` keeps the threshold of the previous render: set it every time.
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
         self.raster = raster_settings(opts);
@@ -365,10 +380,7 @@ impl Renderer {
         } else {
             Some(self.finish(&mut ctx, self.raster))
         };
-        self.contexts.push((threads, ctx));
-        if self.contexts.len() > 2 {
-            self.contexts.remove(0);
-        }
+        self.keep_context(threads, ctx);
         let Some(pm) = pm else { return Vec::new() };
         let mut pixels = pm.data_as_u8_slice().to_vec();
         if let Some(bg) = opts.background {
@@ -479,7 +491,7 @@ impl Renderer {
             return downsample(&big, bw as usize, bh as usize, k as usize);
         }
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
-        let mut ctx = single_threaded_context(w, h);
+        let mut ctx = self.take_context(0, w, h);
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
         let symbols = doc.symbol_boxes().quick();
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
@@ -495,6 +507,7 @@ impl Renderer {
             self.draw_arc(&mut ctx, &frame, n);
         }
         let pm = self.finish(&mut ctx, self.raster);
+        self.keep_context(0, ctx);
         self.end_frame();
         self.raster = raster;
         pm.data_as_u8_slice().to_vec()

@@ -149,6 +149,8 @@ impl VectorcraftApp {
                 placed_keys: Default::default(),
                 view_moved: None,
                 hover_object: None,
+                hover_outline: None,
+                task_bar_colors: None,
                 grab: None,
                 carry_target: None,
                 last_drag: None,

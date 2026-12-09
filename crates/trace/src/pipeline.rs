@@ -220,7 +220,9 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
     let photo = |img: &Raster| params.mode != Mode::BlackAndWhite && quantize::continuous_tone(img);
     let prepared = match deblock::deblocked(img, strength) {
         Some(deblocked) if photo(&deblocked) => Some(smooth::smoothed(&deblocked)),
+        Some(deblocked) if params.mode == Mode::BlackAndWhite => Some(deblock::anti_ring_bw(&deblocked).unwrap_or(deblocked)),
         Some(deblocked) => Some(deblocked),
+        None if params.mode == Mode::BlackAndWhite => deblock::anti_ring_bw(img),
         None => photo(img).then(|| smooth::smoothed(img)),
     };
     let img = prepared.as_ref().unwrap_or(img);

@@ -1,7 +1,7 @@
 //! VectorCraft in the browser.
 //!
 //! Runs the same [`vectorcraft_ui_egui::VectorcraftApp`] as the desktop app through eframe's web
-//! runner (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release`
+//! runner (WebGL2 via glow by default; `?webgpu` opts into WebGPU). Build with `trunk build --release`
 //! from this directory; see `docs/development.md` ("Web build").
 //!
 //! Differences from the desktop app:
@@ -17,7 +17,7 @@
 //! - a Cmd or Ctrl chord the keymap binds runs its command, not the browser's own action as well
 //!   (`Cmd+=` zooms the canvas, not the page; `Cmd+Z` undoes in the document) (`keys`).
 //!
-//! URL query flags: `?webgl` forces the WebGL2 backend instead of WebGPU; `?lang=es` (any
+//! URL query flags: `?webgpu` opts into the WebGPU backend instead of WebGL2 (`?webgl` keeps WebGL2); `?lang=es` (any
 //! language code) stands in for the browser's languages when the interface language is Automatic.
 
 #[cfg(target_arch = "wasm32")]

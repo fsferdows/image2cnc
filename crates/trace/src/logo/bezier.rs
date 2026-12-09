@@ -177,11 +177,7 @@ fn rec(p: &[Point], off: usize, t1: Vec2, t2: Vec2, tol: f64, depth: usize, out:
     } else {
         split.clamp(2, p.len() - 3)
     };
-    let span = if !short && s >= 3 && s + 3 < p.len() && is_smooth_at(p, s) {
-        (p.len() / 8).clamp(1, 3).min(s).min(p.len() - 1 - s)
-    } else {
-        1
-    };
+    let span = if !short && s >= 3 && s + 3 < p.len() && is_smooth_at(p, s) { (p.len() / 8).clamp(1, 3).min(s).min(p.len() - 1 - s) } else { 1 };
     let tc = match (p.get(s - span), p.get(s + span)) {
         (Some(&x), Some(&y)) if x.distance(y) > 1e-12 => (x - y) / x.distance(y),
         _ => t1,
@@ -291,11 +287,7 @@ pub(crate) fn fit_cubics(p: &[Point], t1: Vec2, t2: Vec2, tol: f64) -> Vec<Cubic
     if p.len() >= 2 && tol > 0.0 && p.iter().all(|q| q.x.is_finite() && q.y.is_finite()) {
         rec(p, 0, t1, t2, tol, 0, &mut items);
     }
-    if items.len() > 1 && tol.is_finite() {
-        consolidate_fit(p, t1, t2, tol, items)
-    } else {
-        items.into_iter().map(|(c, _, _)| c).collect()
-    }
+    if items.len() > 1 && tol.is_finite() { consolidate_fit(p, t1, t2, tol, items) } else { items.into_iter().map(|(c, _, _)| c).collect() }
 }
 
 /// Unit direction from `p[i]` towards `p[i + k]` (`sign > 0`) or `p[i - k]` (`sign < 0`).

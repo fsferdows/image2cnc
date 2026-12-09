@@ -360,3 +360,104 @@ fn release_compound_path_splits_traced_component_into_individual_layers() {
     assert_eq!(st2.selection.objects.len(), 2);
     assert_eq!(render_pixels(&s2, 120, 100), before_comp_pixels);
 }
+
+fn two_holed_islands_art(x: u32, y: u32) -> [u8; 4] {
+    let ring = |cx: f64, cy: f64| {
+        let d = (f64::from(x) + 0.5 - cx).hypot(f64::from(y) + 0.5 - cy);
+        (8.0..=22.0).contains(&d)
+    };
+    if ring(32.0, 50.0) || ring(92.0, 50.0) { [15, 15, 15, 255] } else { [248, 248, 248, 255] }
+}
+
+#[test]
+fn expand_and_ungroup_split_disjoint_islands_preserving_holes_and_pixels() {
+    let params = json!({"mode": "blackAndWhite", "threshold": 128});
+    let mut flat = new_doc_with_art(128, 100, two_holed_islands_art);
+    flat.execute("imageTrace.makeAndExpand", &json!({"params": params})).unwrap();
+    let expected_pixels = render_pixels(&flat, 128, 100);
+
+    // 1. Expand with layers splits two separated black rings into separate component sublayers,
+    // each keeping its inner hole as a 2-subpath compound/path.
+    let mut exp = new_doc_with_art(128, 100, two_holed_islands_art);
+    let g = NodeId(exp.execute("imageTrace.make", &json!({"params": params})).unwrap()["id"].as_u64().unwrap());
+    exp.execute("imageTrace.expand", &json!({"id": g.0, "layers": true})).unwrap();
+    check_session(&exp).unwrap();
+    assert_eq!(render_pixels(&exp, 128, 100), expected_pixels);
+
+    let hits_left = objects_at(&exp.doc().unwrap().doc, Point::new(18.0, 50.0), HitOptions::default(), None);
+    let hits_right = objects_at(&exp.doc().unwrap().doc, Point::new(78.0, 50.0), HitOptions::default(), None);
+    assert!(!hits_left.is_empty() && !hits_right.is_empty());
+    assert_ne!(hits_left[0], hits_right[0], "disjoint black islands must become separate component layers");
+
+    let left_node = node(&exp, hits_left[0]);
+    let right_node = node(&exp, hits_right[0]);
+    let ring_subpath_count = |n: &vectorcraft_doc::Node| match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.len(),
+        NodeKind::Compound { children, .. } => children.len(),
+        other => panic!("expected Path or Compound ring node, got {other:?}"),
+    };
+    assert_eq!(ring_subpath_count(&left_node), 2, "left ring must retain outer contour + inner hole");
+    assert_eq!(ring_subpath_count(&right_node), 2, "right ring must retain outer contour + inner hole");
+
+    // 2. Plain object.ungroup on live trace similarly splits disjoint islands and keeps pixels.
+    let mut ung = new_doc_with_art(128, 100, two_holed_islands_art);
+    ung.execute("imageTrace.make", &json!({"params": params})).unwrap();
+    ung.execute("object.ungroup", &json!({})).unwrap();
+    check_session(&ung).unwrap();
+    assert_eq!(render_pixels(&ung, 128, 100), expected_pixels);
+
+    let ug_left = objects_at(&ung.doc().unwrap().doc, Point::new(18.0, 50.0), HitOptions::default(), None);
+    let ug_right = objects_at(&ung.doc().unwrap().doc, Point::new(78.0, 50.0), HitOptions::default(), None);
+    assert!(!ug_left.is_empty() && !ug_right.is_empty());
+    assert_ne!(ug_left[0], ug_right[0], "ungroup splits disjoint islands into separate targets");
+}
+
+#[test]
+fn isolating_expanded_trace_sublayers_and_keeping_isolation_on_release_or_sublayer() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind, select};
+
+    let mut s = new_doc_with_art(128, 100, two_holed_islands_art);
+    let trace_id =
+        NodeId(s.execute("imageTrace.make", &json!({"params": {"mode": "blackAndWhite", "threshold": 128}})).unwrap()["id"].as_u64().unwrap());
+    s.execute("imageTrace.expand", &json!({"id": trace_id.0, "layers": true})).unwrap();
+
+    // Expanded `Image Trace` and its component sublayers are Layer nodes and must be isolatable.
+    let comp_layer = s.doc().unwrap().doc.children(Some(trace_id)).unwrap()[0].id;
+    assert!(select::isolates(&node(&s, trace_id).kind));
+    assert!(select::isolates(&node(&s, comp_layer).kind));
+
+    // Isolate Image Trace layer even though active_layer still refers to top-level Layer 1.
+    s.execute("object.isolate", &json!({"id": trace_id.0})).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(trace_id));
+
+    // Adding a new sublayer while isolated inside Image Trace must place it inside Image Trace.
+    let sub_new = NodeId(s.execute("layer.newSublayer", &json!({"name": "Extra"})).unwrap()["id"].as_u64().unwrap());
+    check_session(&s).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(sub_new), Some(trace_id));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // Isolate one component sublayer and double-click the black ring inside it to descend into its Compound path.
+    let left_ring_id = objects_at(&s.doc().unwrap().doc, Point::new(18.0, 50.0), HitOptions::default(), None)[0];
+    let left_comp_layer = s.doc().unwrap().doc.parent_of(left_ring_id).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(left_comp_layer), Some(trace_id));
+
+    s.execute("object.isolate", &json!({"id": left_comp_layer.0})).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(left_comp_layer));
+
+    let view = vectorcraft_engine::ViewInfo::default();
+    s.select_tool("selection", view).unwrap();
+    let pt = Point::new(18.0, 50.0);
+    let click_ev = |kind| PointerEvent { kind, pos: pt, mods: Mods::default(), backquote: false, pressure: 1.0, pen: None };
+    s.pointer(&click_ev(PointerKind::Down), view).unwrap();
+    s.pointer(&click_ev(PointerKind::Up), view).unwrap();
+    s.pointer(&click_ev(PointerKind::DoubleClick), view).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(left_ring_id), "double-click descends into the ring Compound path");
+
+    // Releasing the compound path while inside its component sublayer keeps the component sublayer isolated.
+    s.execute("object.isolate", &json!({"id": left_comp_layer.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [left_ring_id.0]})).unwrap();
+    s.execute("object.compoundPath.release", &json!({})).unwrap();
+    check_session(&s).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(left_comp_layer), "release inside sublayer keeps sublayer isolated");
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 2, "inner hole and outer contour release cleanly");
+}

@@ -30,11 +30,8 @@ pub(super) const KIND: &str = "exportAs";
 static BUILT_IN: LazyLock<Vec<&'static Format>> =
     LazyLock::new(|| fileio::FORMATS.iter().filter(|f| f.write && !matches!(f.id, "vectorcraft" | "ai")).collect());
 /// Formats listed after them that can't be written (`fileio::unsupported` ids), greyed out.
-const UNAVAILABLE: [(&str, &str); 3] = [
-    ("dwg", "DWG (use DXF)"),
-    ("eng", "ENG / JDPaint (use CNC G-Code .mmg or DXF)"),
-    ("art", "ArtCAM .art (use CNC G-Code .tap or DXF)"),
-];
+const UNAVAILABLE: [(&str, &str); 3] =
+    [("dwg", "DWG (use DXF)"), ("eng", "ENG / JDPaint (use CNC G-Code .mmg or DXF)"), ("art", "ArtCAM .art (use CNC G-Code .tap or DXF)")];
 
 /// The formats Export As writes: the built-in ones, then those of the installed exporter plug-ins.
 pub(super) fn formats() -> Vec<&'static Format> {

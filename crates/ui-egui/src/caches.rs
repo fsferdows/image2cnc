@@ -105,6 +105,10 @@ pub struct CanvasCache {
     /// outlines, with what it was found for: finding it again, which can sample a color, waits
     /// until one of those changes.
     pub hover_object: Option<(canvas::HoverObjectKey, Option<vectorcraft_doc::NodeId>)>,
+    /// Cached hover highlight outline so repeated hover frames skip spatial hit-testing and outline construction.
+    pub(crate) hover_outline: Option<(canvas::selection::HoverOutlineKey, Option<canvas::selection::Hovered>)>,
+    /// Memoized `has_colors` check for the Contextual Task Bar (`(doc.uid, doc.revision)`).
+    pub task_bar_colors: Option<((u64, u64), bool)>,
     /// Where the press of the gesture running on the canvas landed, in document points: a move carried out of the
     /// canvas drops its art there relative to the pointer (`canvas::drops`).
     pub grab: Option<Point>,

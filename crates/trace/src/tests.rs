@@ -4666,3 +4666,56 @@ fn relief_tracing_handles_sunlit_teak_beveled_grain_gray_relief_and_flat_brown()
     let res_flat = trace(&flat_brown, &TraceParams { ignore_white: true, ..preset("Default").unwrap() });
     assert_eq!(res_flat.paths.len(), 1, "flat brown square should remain 1 solid path, got {}", res_flat.paths.len());
 }
+
+#[test]
+fn bw_jpeg_feather_silhouette_resists_ringing_and_pinching() {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::imageops::FilterType;
+
+    // Synthesize an anti-aliased feathered wing silhouette with a narrow white slit cutout,
+    // compress through double JPEG + triangle downscale (stresses block ringing & bridge pinching).
+    let (rw, rh) = (200u32, 200u32);
+    let inside = |fx: f64, fy: f64| -> bool {
+        let (dx, dy) = (fx - 102.0, fy - 104.0);
+        let body = (dx / 45.0).powi(2) + (dy / 52.0).powi(2) < 1.0;
+        let feathers = (0..5).any(|k| {
+            let ang = -2.7 + f64::from(k) * 0.30;
+            let len = 76.0 - f64::from(k) * 4.5;
+            let (vx, vy) = (ang.cos(), ang.sin());
+            let along = dx * vx + dy * vy;
+            let perp = -dx * vy + dy * vx;
+            along >= 16.0 && along <= len && perp.abs() < 10.5 * (1.0 - (along - 16.0) / (len - 12.0)).max(0.08)
+        });
+        let slit = ((dx + 18.0) * 0.4 - (dy + 4.0) * 0.9).abs() < 1.8 && dx > -42.0 && dx < 8.0 && dy > -24.0 && dy < 30.0;
+        (body || feathers) && !slit
+    };
+
+    let hires = image::RgbaImage::from_fn(rw, rh, |x, y| {
+        let mut hits = 0u8;
+        for sy in 0..4 {
+            for sx in 0..4 {
+                if inside(f64::from(x) + (f64::from(sx) + 0.5) * 0.25, f64::from(y) + (f64::from(sy) + 0.5) * 0.25) {
+                    hits += 1;
+                }
+            }
+        }
+        let v = 255 - ((u16::from(hits) * 255) / 16) as u8;
+        image::Rgba([v, v, v, 255])
+    });
+    let mut jpg1 = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpg1, 58).encode_image(&image::DynamicImage::ImageRgba8(hires).to_rgb8()).unwrap();
+    let down = image::load_from_memory(&jpg1).unwrap().resize_exact(150, 150, FilterType::Triangle);
+    let mut jpg2 = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpg2, 65).encode_image(&down.to_rgb8()).unwrap();
+    let raster = Raster::decode(&jpg2).unwrap();
+
+    for (name, max_anchors, max_subpaths) in [("Default", 280usize, 10usize), ("Black and White Logo", 200usize, 8usize)] {
+        let res = trace(&raster, &preset(name).unwrap());
+        let anchors: usize = res.paths.iter().map(|p| p.path.anchor_count()).sum();
+        let subpaths: usize = res.paths.iter().map(|p| p.path.subpaths.len()).sum();
+        let black_area: f64 = res.paths.iter().filter(|p| p.color[0] < 128).map(|p| net_area(&p.path)).sum();
+        assert!(anchors <= max_anchors, "{name} generated hairy/excessive anchors: {anchors} > {max_anchors}");
+        assert!(subpaths <= max_subpaths, "{name} generated excess subpaths: {subpaths} > {max_subpaths}");
+        assert!((2_800.0..=4_600.0).contains(&black_area), "{name} black area out of expected range: {black_area}");
+    }
+}

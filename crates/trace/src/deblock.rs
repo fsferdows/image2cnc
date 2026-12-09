@@ -297,6 +297,134 @@ pub(crate) fn deblocked(img: &Raster, strength: Strength) -> Option<Raster> {
     Some(Raster { width: img.width, height: img.height, rgba })
 }
 
+fn coherent_ridge_axis(luma: &[i32], w: usize, x: usize, y: usize) -> Option<(isize, isize)> {
+    let at = |dx: isize, dy: isize| luma[(y as isize + dy) as usize * w + (x as isize + dx) as usize];
+    let c = at(0, 0);
+    for (dx, dy) in [(1isize, 0isize), (0, 1), (1, 1), (1, -1)] {
+        let a = at(-dx, -dy);
+        let b = at(dx, dy);
+        if (a - c).abs() <= 24 && (b - c).abs() <= 24 {
+            let pa = at(-dy, dx);
+            let pb = at(dy, -dx);
+            if (pa - c).abs() >= 60 && (pb - c).abs() >= 60 && (pa - c).signum() == (pb - c).signum() {
+                return Some((dx, dy));
+            }
+        }
+    }
+    None
+}
+
+fn is_ring_spike(luma: &[i32], w: usize, x: usize, y: usize) -> bool {
+    if coherent_ridge_axis(luma, w, x, y).is_some() {
+        return false;
+    }
+    let i = y * w + x;
+    let c = luma[i];
+    // Protect crisp extreme dark tips (< 24) and bright white pinholes (> 231).
+    if !(24..=231).contains(&c) {
+        return false;
+    }
+    let at = |dx: isize, dy: isize| luma[(y as isize + dy) as usize * w + (x as isize + dx) as usize];
+    let smooth_tangent = [(1isize, 0isize), (0, 1), (1, 1), (1, -1)].into_iter().any(|(dx, dy)| {
+        let a = at(-dx, -dy);
+        let b = at(dx, dy);
+        (c - a) * (b - c) >= 0 && (a - b).abs() <= 24
+    });
+    if smooth_tangent {
+        return false;
+    }
+    let (l, r, u, d) = (luma[i - 1], luma[i + 1], luma[i - w], luma[i + w]);
+    let rev_h = (c - l) * (r - c) <= -256 && (c - l).abs().min((c - r).abs()) <= 115 && (l - r).abs() <= 130;
+    let rev_v = (c - u) * (d - c) <= -256 && (c - u).abs().min((c - d).abs()) <= 115 && (u - d).abs() <= 130;
+    rev_h || rev_v
+}
+
+fn detect_ringing(luma: &[i32], px: &[[u8; 4]], w: usize, h: usize) -> usize {
+    let (mut edge_px, mut ring_px) = (0usize, 0usize);
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let i = y * w + x;
+            if px[i][3] < 128 {
+                continue;
+            }
+            let (mut lo, mut hi) = (255i32, 0i32);
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    let v = luma[(y as isize + dy) as usize * w + (x as isize + dx) as usize];
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+            if hi - lo < 50 {
+                continue;
+            }
+            edge_px += 1;
+            if is_ring_spike(luma, w, x, y) {
+                ring_px += 1;
+            }
+        }
+    }
+    if ring_px >= 14 && ring_px * 100 >= edge_px.max(1) * 10 { if ring_px * 100 >= edge_px.max(1) * 20 { 2 } else { 1 } } else { 0 }
+}
+
+/// Suppresses high-frequency JPEG ringing and sawtooth edge spikes on compressed or resized
+/// black-and-white images while keeping monotonic anti-aliased edges and coherent 1 px lines crisp.
+pub(crate) fn anti_ring_bw(img: &Raster) -> Option<Raster> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w < 3 || h < 3 || img.rgba.len() != w.saturating_mul(h).saturating_mul(4) {
+        return None;
+    }
+    let px = img.rgba.as_chunks::<4>().0;
+    let mut cur_luma: Vec<i32> = px.iter().map(|p| i32::from(quantize::luma(*p))).collect();
+    let passes = detect_ringing(&cur_luma, px, w, h);
+    if passes == 0 {
+        return None;
+    }
+    let mut cur = img.rgba.clone();
+    let inv_2sig2 = 1.0 / (2.0 * 95.0 * 95.0);
+    for _ in 0..passes {
+        let src = cur.clone();
+        let src_px = src.as_chunks::<4>().0;
+        let out_px = cur.as_chunks_mut::<4>().0;
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let i = y * w + x;
+                if src_px[i][3] < 128 || !is_ring_spike(&cur_luma, w, x, y) {
+                    continue;
+                }
+                let yc = f64::from(cur_luma[i]);
+                let (mut wsum, mut rgb) = (0.0f64, [0.0f64; 3]);
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        let ni = (y as isize + dy) as usize * w + (x as isize + dx) as usize;
+                        if src_px[ni][3] < 128 {
+                            continue;
+                        }
+                        let sp = match dx.abs() + dy.abs() {
+                            0 => 0.4,
+                            1 => 1.0,
+                            _ => 0.6,
+                        };
+                        let diff = f64::from(cur_luma[ni]) - yc;
+                        let wt = sp * (-diff * diff * inv_2sig2).exp();
+                        wsum += wt;
+                        for c in 0..3 {
+                            rgb[c] += wt * f64::from(src_px[ni][c]);
+                        }
+                    }
+                }
+                if wsum > 0.0 {
+                    for c in 0..3 {
+                        out_px[i][c] = (rgb[c] / wsum).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        cur_luma = cur.as_chunks::<4>().0.iter().map(|p| i32::from(quantize::luma(*p))).collect();
+    }
+    Some(Raster { width: img.width, height: img.height, rgba: cur })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

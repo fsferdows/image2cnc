@@ -8,8 +8,8 @@ use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use serde_json::{Map, Value, json};
 use vectorcraft_cad::gcode::{
-    CUT_DEPTH_RANGE, DEFAULT_TOLERANCE, FEED_RANGE, GCodeOptions, GCodePreset, GCodeUnit, MAX_SPINDLE_SPEED, Origin, PASS_DEPTH_RANGE,
-    SAFE_Z_RANGE, TOLERANCE_RANGE,
+    CUT_DEPTH_RANGE, DEFAULT_TOLERANCE, FEED_RANGE, GCodeOptions, GCodePreset, GCodeUnit, MAX_SPINDLE_SPEED, Origin, PASS_DEPTH_RANGE, SAFE_Z_RANGE,
+    TOLERANCE_RANGE,
 };
 use vectorcraft_engine::cmd::fileio;
 
@@ -93,9 +93,7 @@ pub fn open(app: &mut VectorcraftApp, params: &Value) {
     let values = dialog_fields(&fields);
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, values, |fields| {
-        ParamDialog::new(KIND, tl!("CNC G-Code Options"), rows())
-            .values(Bind::bound(fields))
-            .ok_label(tl!("Export CNC").into())
+        ParamDialog::new(KIND, tl!("CNC G-Code Options"), rows()).values(Bind::bound(fields)).ok_label(tl!("Export CNC").into())
     });
     export_host::open(app, Export::Gcode, selection, dialog);
 }
@@ -127,20 +125,10 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     let remembered = Value::Object(map.into_iter().filter(|(k, _)| !PER_EXPORT.contains(&k.as_str())).collect());
     let exported = super::export_as::exported(open.selection, params);
     let f = fileio::format("gcode").ok_or("no G-Code encoder")?;
-    let path = fields.text("path").map(|p| {
-        if io::is_web(app) {
-            resolve_path_extension(p.to_string(), preset_ext)
-        } else {
-            p.to_string()
-        }
-    });
+    let path = fields.text("path").map(|p| if io::is_web(app) { resolve_path_extension(p.to_string(), preset_ext) } else { p.to_string() });
     let from_none = path.is_none();
     io::export_path(app, path, f, move |app, chosen| {
-        let final_path = if from_none || io::is_web(app) {
-            resolve_path_extension(chosen, preset_ext)
-        } else {
-            chosen
-        };
+        let final_path = if from_none || io::is_web(app) { resolve_path_extension(chosen, preset_ext) } else { chosen };
         let before = std::mem::replace(&mut app.ui.gcode_options, remembered);
         let r = io::export(app, Some("gcode"), Some(final_path), &exported);
         if r.is_err() {

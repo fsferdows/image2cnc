@@ -719,9 +719,232 @@ fn color_group_to_layer(d: &mut Document, state: &mut LayerExpandState, node: Ar
     Arc::new(layer)
 }
 
-fn node_to_component_layer(d: &mut Document, state: &mut LayerExpandState, node: Arc<Node>) -> Arc<Node> {
+const MAX_ISLAND_SPLIT_SUBPATHS: usize = 2048;
+
+fn interior_point_of_subpath(sp: &vectorcraft_geom::SubPath, bez: &kurbo::BezPath, bbox: Rect) -> Point {
+    use kurbo::{ParamCurve as _, ParamCurveDeriv as _, Shape as _};
+    let c = bbox.center();
+    if sp.closed && bez.winding(c) != 0 {
+        return c;
+    }
+    if sp.closed && sp.anchors.len() >= 2 {
+        for seg_idx in 0..sp.segment_count().min(8) {
+            let seg = sp.segment(seg_idx);
+            let p = seg.eval(0.5);
+            let d = seg.deriv().eval(0.5);
+            let len = d.x.hypot(d.y);
+            if len > 1e-6 {
+                let normal = kurbo::Vec2::new(-d.y / len, d.x / len);
+                for eps in [0.05, -0.05, 0.25, -0.25] {
+                    let cand = p + normal * eps;
+                    if bez.winding(cand) != 0 {
+                        return cand;
+                    }
+                }
+            }
+        }
+    }
+    sp.anchors.first().map_or(c, |a| a.p)
+}
+
+fn collect_subpaths_for_split(n: &Node) -> Option<(vectorcraft_geom::FillRule, Vec<vectorcraft_geom::SubPath>)> {
+    if !n.appearance.effects.is_empty() || vectorcraft_render::effects::has_pathfinder(n) || n.extras().shaper.is_some() {
+        return None;
+    }
+    let (rule, subpaths) = match &n.kind {
+        NodeKind::Compound { children, rule } => {
+            let mut out = Vec::with_capacity(children.len());
+            for ch in children {
+                match &ch.kind {
+                    NodeKind::Path { path, live: None, clipping: false, guide: false, .. } => {
+                        out.extend(path.subpaths.iter().cloned());
+                    }
+                    _ => return None,
+                }
+            }
+            (*rule, out)
+        }
+        NodeKind::Path { path, rule, live: None, clipping: false, guide: false } if path.subpaths.len() >= 2 => (*rule, path.subpaths.clone()),
+        _ => return None,
+    };
+    (2..=MAX_ISLAND_SPLIT_SUBPATHS).contains(&subpaths.len()).then_some((rule, subpaths))
+}
+
+struct IslandUf {
+    parent: Vec<usize>,
+}
+
+impl IslandUf {
+    fn new(n: usize) -> Self {
+        Self { parent: (0..n).collect() }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let p = self.parent[x];
+            self.parent[x] = self.parent[p];
+            x = p;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
+}
+
+fn enclosing_island_parents(bez: &[kurbo::BezPath], bbox: &[Rect], area: &[f64], closed: &[bool], sample: &[Point]) -> Vec<Option<usize>> {
+    use kurbo::Shape as _;
+    let n = bez.len();
+    let eps = 1e-3;
+    let mut parent = vec![None::<usize>; n];
+    for i in 0..n {
+        let bi = bbox[i];
+        let mut best: Option<(f64, usize)> = None;
+        for j in 0..n {
+            if i == j || !closed[j] || area[j] <= area[i] + eps {
+                continue;
+            }
+            let bj = bbox[j];
+            if bi.x0 >= bj.x0 - eps
+                && bi.x1 <= bj.x1 + eps
+                && bi.y0 >= bj.y0 - eps
+                && bi.y1 <= bj.y1 + eps
+                && bez[j].winding(sample[i]) != 0
+                && best.is_none_or(|(ba, _)| area[j] < ba)
+            {
+                best = Some((area[j], j));
+            }
+        }
+        parent[i] = best.map(|(_, j)| j);
+    }
+    parent
+}
+
+fn union_overlapping_siblings(
+    uf: &mut IslandUf,
+    parent: &[Option<usize>],
+    bez: &[kurbo::BezPath],
+    bbox: &[Rect],
+    sample: &[Point],
+    rule: vectorcraft_geom::FillRule,
+) {
+    use kurbo::Shape as _;
+    let n = bez.len();
+    for i in 0..n {
+        let mut depth = 0usize;
+        let mut cur = parent[i];
+        let mut nonzero_sum = 0i32;
+        while let Some(p) = cur.filter(|_| depth < n) {
+            nonzero_sum += bez[p].winding(sample[i]);
+            depth += 1;
+            cur = parent[p];
+        }
+        if let Some(p) = parent[i]
+            && (depth % 2 == 1 || (rule == vectorcraft_geom::FillRule::NonZero && nonzero_sum != 0))
+        {
+            uf.union(i, p);
+        }
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let overlaps = bbox[i].x0 < bbox[j].x1 && bbox[j].x0 < bbox[i].x1 && bbox[i].y0 < bbox[j].y1 && bbox[j].y0 < bbox[i].y1;
+            if overlaps && (bez[j].winding(sample[i]) != 0 || bez[i].winding(sample[j]) != 0) && parent[i] != Some(j) && parent[j] != Some(i) {
+                uf.union(i, j);
+            }
+        }
+    }
+}
+
+fn subpath_bez(sp: &vectorcraft_geom::SubPath) -> kurbo::BezPath {
+    let mut out = kurbo::BezPath::new();
+    sp.to_bezpath_into(&mut out);
+    out
+}
+
+fn partition_islands(rule: vectorcraft_geom::FillRule, pieces: &[vectorcraft_geom::SubPath]) -> Vec<Vec<usize>> {
+    let n = pieces.len();
+    let bez: Vec<kurbo::BezPath> = pieces.iter().map(subpath_bez).collect();
+    let bbox: Vec<Rect> = bez.iter().map(kurbo::Shape::bounding_box).collect();
+    let area: Vec<f64> = pieces.iter().map(vectorcraft_geom::SubPath::area).collect();
+    let closed: Vec<bool> = pieces.iter().map(|p| p.closed).collect();
+    let sample: Vec<Point> = pieces.iter().enumerate().map(|(i, p)| interior_point_of_subpath(p, &bez[i], bbox[i])).collect();
+
+    let parent = enclosing_island_parents(&bez, &bbox, &area, &closed, &sample);
+    let mut uf = IslandUf::new(n);
+    union_overlapping_siblings(&mut uf, &parent, &bez, &bbox, &sample, rule);
+
+    let mut order: Vec<usize> = Vec::new();
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let root = uf.find(i);
+        groups
+            .entry(root)
+            .or_insert_with(|| {
+                order.push(root);
+                Vec::new()
+            })
+            .push(i);
+    }
+    order.into_iter().filter_map(|r| groups.remove(&r)).collect()
+}
+
+fn can_split_compound_islands(n: &Node) -> bool {
+    let Some((rule, pieces)) = collect_subpaths_for_split(n) else { return false };
+    partition_islands(rule, &pieces).len() > 1
+}
+
+fn split_compound_islands(d: &mut Document, node: Arc<Node>) -> Vec<Arc<Node>> {
+    let Some((rule, pieces)) = collect_subpaths_for_split(&node) else {
+        return vec![node];
+    };
+    let groups = partition_islands(rule, &pieces);
+    if groups.len() <= 1 {
+        return vec![node];
+    }
+    let pixel_aligned = node.extras().pixel_aligned;
+    groups
+        .into_iter()
+        .map(|idxs| {
+            let mut out = if idxs.len() == 1 {
+                let path = vectorcraft_geom::PathData::single(pieces[idxs[0]].clone());
+                Node::new(d.alloc_id(), NodeKind::Path { path, rule, live: None, clipping: false, guide: false })
+            } else {
+                let children: Vec<Arc<Node>> = idxs
+                    .into_iter()
+                    .map(|idx| {
+                        let path = vectorcraft_geom::PathData::single(pieces[idx].clone());
+                        let mut c = Node::new(d.alloc_id(), NodeKind::Path { path, rule, live: None, clipping: false, guide: false });
+                        c.appearance = node.appearance.clone();
+                        if pixel_aligned {
+                            c.extras_mut().pixel_aligned = true;
+                        }
+                        Arc::new(c)
+                    })
+                    .collect();
+                Node::new(d.alloc_id(), NodeKind::Compound { children, rule })
+            };
+            if let NodeKind::Path { rule: r, .. } = &mut out.kind {
+                *r = rule;
+            }
+            out.appearance = node.appearance.clone();
+            out.visible = node.visible;
+            out.locked = node.locked;
+            if pixel_aligned {
+                out.extras_mut().pixel_aligned = true;
+            }
+            Arc::new(out)
+        })
+        .collect()
+}
+
+fn node_to_component_layers(d: &mut Document, state: &mut LayerExpandState, node: Arc<Node>) -> Vec<Arc<Node>> {
     if is_seam_fills(&node) {
-        return wrap_in_layer(d, &mut state.layers, SEAM_FILLS_NAME, node);
+        return vec![wrap_in_layer(d, &mut state.layers, SEAM_FILLS_NAME, node)];
     }
     let expandable_group = matches!(node.kind, NodeKind::Group { clip: false, .. })
         && !vectorcraft_render::effects::has_pathfinder(&node)
@@ -733,14 +956,19 @@ fn node_to_component_layer(d: &mut Document, state: &mut LayerExpandState, node:
         let color = state.layers.next_color();
         let placeholder = group_node_to_layer(cloned, color, name.clone(), vec![]);
         state.layers.add(&placeholder);
-        let sublayers: Vec<Arc<Node>> = inner.into_iter().map(|c| node_to_component_layer(d, state, c)).collect();
+        let sublayers: Vec<Arc<Node>> = inner.into_iter().flat_map(|c| node_to_component_layers(d, state, c)).collect();
         let layer = group_node_to_layer(placeholder, color, name, sublayers);
         state.open.push(layer.id);
-        return Arc::new(layer);
+        return vec![Arc::new(layer)];
     }
-    let name = component_layer_name(&node, &mut state.idx);
-    state.leaves.push(node.id);
-    wrap_in_layer(d, &mut state.layers, &name, node)
+    split_compound_islands(d, node)
+        .into_iter()
+        .map(|piece| {
+            let name = component_layer_name(&piece, &mut state.idx);
+            state.leaves.push(piece.id);
+            wrap_in_layer(d, &mut state.layers, &name, piece)
+        })
+        .collect()
 }
 
 fn expand_items_to_layers(
@@ -757,7 +985,7 @@ fn expand_items_to_layers(
         return Ok(grouped_items.into_iter().map(|n| color_group_to_layer(d, state, n)).collect());
     }
     state.idx = 0;
-    Ok(items.into_iter().map(|n| node_to_component_layer(d, state, n)).collect())
+    Ok(items.into_iter().flat_map(|n| node_to_component_layers(d, state, n)).collect())
 }
 
 fn open_layer_rows(s: &mut Session, open: &[NodeId]) -> Result<()> {
@@ -822,15 +1050,21 @@ fn items_to_flat_component_layers(d: &mut Document, state: &mut LayerExpandState
     }
     leaves
         .into_iter()
-        .map(|leaf| {
-            let layer = if is_seam_fills(&leaf) {
-                wrap_in_layer(d, &mut state.layers, SEAM_FILLS_NAME, leaf)
+        .flat_map(|leaf| {
+            if is_seam_fills(&leaf) {
+                let layer = wrap_in_layer(d, &mut state.layers, SEAM_FILLS_NAME, leaf);
+                vec![Arc::try_unwrap(layer).unwrap_or_else(|a| (*a).clone())]
             } else {
-                let name = component_layer_name(&leaf, &mut state.idx);
-                state.leaves.push(leaf.id);
-                wrap_in_layer(d, &mut state.layers, &name, leaf)
-            };
-            Arc::try_unwrap(layer).unwrap_or_else(|a| (*a).clone())
+                split_compound_islands(d, leaf)
+                    .into_iter()
+                    .map(|piece| {
+                        let name = component_layer_name(&piece, &mut state.idx);
+                        state.leaves.push(piece.id);
+                        let layer = wrap_in_layer(d, &mut state.layers, &name, piece);
+                        Arc::try_unwrap(layer).unwrap_or_else(|a| (*a).clone())
+                    })
+                    .collect()
+            }
         })
         .collect()
 }
@@ -879,6 +1113,9 @@ fn needs_trace_layer_unwrap(d: &Document, iso: Option<NodeId>, id: NodeId) -> bo
     if is_trace_group(n) && iso != Some(id) && parent_accepts_layers(d, id) {
         return true;
     }
+    if iso == Some(id) && can_split_compound_islands(n) && has_trace_ancestor(d, id) {
+        return true;
+    }
     let in_iso = iso.is_some_and(|i| id != i && (d.node(i).is_some_and(is_trace_container) || has_trace_ancestor(d, i)));
     let in_trace_layer = !in_iso && has_trace_ancestor(d, id);
     if !(in_iso || in_trace_layer) {
@@ -905,10 +1142,16 @@ fn needs_trace_layer_unwrap(d: &Document, iso: Option<NodeId>, id: NodeId) -> bo
         }
         NodeKind::Layer { children, .. } => {
             !is_seam_fills(n)
-                && (children.iter().any(|c| c.is_layer() || matches!(c.kind, NodeKind::Group { .. } | NodeKind::Image(_))) || children.len() > 1)
+                && (children
+                    .iter()
+                    .any(|c| c.is_layer() || matches!(c.kind, NodeKind::Group { .. } | NodeKind::Image(_)) || can_split_compound_islands(c))
+                    || children.len() > 1)
         }
         NodeKind::Image(_) => false,
         _ => {
+            if can_split_compound_islands(n) {
+                return true;
+            }
             let Some(pid) = d.parent_of(id) else { return false };
             let Some(parent) = d.node(pid) else { return false };
             if is_seam_fills(parent) {
@@ -923,6 +1166,9 @@ fn trace_container_has_bare_items(d: &Document, iso_id: NodeId) -> bool {
     let Some(n) = d.node(iso_id) else { return false };
     if is_trace_group(n) && parent_accepts_layers(d, iso_id) {
         return n.children().is_some_and(|ch| ch.iter().any(|c| !matches!(c.kind, NodeKind::Image(_))));
+    }
+    if can_split_compound_islands(n) && has_trace_ancestor(d, iso_id) {
+        return true;
     }
     (n.is_layer() || can_promote_iso_container(d, iso_id))
         && n.children().is_some_and(|ch| ch.iter().any(|c| needs_trace_layer_unwrap(d, Some(iso_id), c.id)))
@@ -995,10 +1241,15 @@ fn ungroup_isolated_trace_container(d: &mut Document, state: &mut LayerExpandSta
             if select_all_leaves || sel_set.contains(&ch.id) {
                 new_sel.extend(state.leaves[start..].iter().copied());
             } else if node_contains_any(&ch, &sel_set) {
+                let mut any_kept = false;
                 for &leaf in &state.leaves[start..] {
                     if sel_set.contains(&leaf) {
                         new_sel.push(leaf);
+                        any_kept = true;
                     }
+                }
+                if !any_kept {
+                    new_sel.extend(state.leaves[start..].iter().copied());
                 }
             }
             ungrouped.push((ch.id, layers));
@@ -1026,17 +1277,41 @@ fn ungroup_one_trace_target(
     trace_iso: Option<NodeId>,
     id: NodeId,
     new_sel: &mut Vec<NodeId>,
+    next_iso: &mut Option<NodeId>,
 ) -> Option<(NodeId, Vec<Node>)> {
     if needs_trace_layer_unwrap(d, trace_iso, id) {
         let orig = d.node(id).cloned()?;
         let items = if is_trace_group(&orig) { orig.children().cloned().unwrap_or_default() } else { vec![Arc::new(orig)] };
-        if let Some(anc) = d.ancestry(id) {
-            state.open.extend(anc);
-        }
+        let split_single_wrapper = can_split_compound_islands(d.node(id)?)
+            .then(|| should_split_released_compound_into_layers(d, id))
+            .flatten()
+            .filter(|&wrapper| wrapper != id);
+        let replace_id = match split_single_wrapper {
+            Some(wrapper) if trace_iso == Some(wrapper) || trace_iso == Some(id) => {
+                *next_iso = Some(wrapper);
+                if let Some(anc) = d.ancestry(wrapper) {
+                    state.open.extend(anc);
+                }
+                state.open.push(wrapper);
+                id
+            }
+            Some(wrapper) => {
+                if let Some(anc) = d.ancestry(wrapper) {
+                    state.open.extend(anc);
+                }
+                wrapper
+            }
+            None => {
+                if let Some(anc) = d.ancestry(id) {
+                    state.open.extend(anc);
+                }
+                id
+            }
+        };
         let start = state.leaves.len();
         let layers = items_to_flat_component_layers(d, state, items);
         new_sel.extend(state.leaves[start..].iter().copied());
-        return Some((id, layers));
+        return Some((replace_id, layers));
     }
     let Some(out) = d.node(id).and_then(crate::cmd::object::unwrap_group_members) else {
         new_sel.push(id);
@@ -1058,12 +1333,29 @@ pub(crate) fn try_ungroup_isolated_empty_trace(s: &mut Session) -> Result<bool> 
         }
         iso
     };
-    let open_layers = s.edit("Ungroup", |d, sel| {
+    let (open_layers, next_iso) = s.edit("Ungroup", |d, sel| {
         let mut state = LayerExpandState::new(d);
-        let new_sel = ungroup_isolated_trace_container(d, &mut state, iso_id, &[])?;
+        let mut next_iso = None;
+        let new_sel = if d.node(iso_id).is_some_and(can_split_compound_islands) {
+            let mut s_out = Vec::new();
+            if let Some(entry) = ungroup_one_trace_target(d, &mut state, Some(iso_id), iso_id, &mut s_out, &mut next_iso) {
+                d.insert_beside(vec![entry], true)?;
+            }
+            s_out
+        } else {
+            ungroup_isolated_trace_container(d, &mut state, iso_id, &[])?
+        };
         sel.set(new_sel);
-        Ok(state.open)
+        Ok((state.open, next_iso))
     })?;
+    if let Some(iso) = next_iso
+        && let Ok(st) = s.doc_mut()
+        && st.doc.node(iso).is_some()
+        && st.isolation != Some(iso)
+    {
+        st.isolation = Some(iso);
+        st.revision += 1;
+    }
     open_layer_rows(s, &open_layers)?;
     Ok(true)
 }
@@ -1080,7 +1372,7 @@ pub(crate) fn try_ungroup_trace(s: &mut Session, ids: &[NodeId]) -> Result<bool>
     if !any {
         return Ok(false);
     }
-    let open_layers = s.edit("Ungroup", |d, sel| {
+    let (open_layers, next_iso) = s.edit("Ungroup", |d, sel| {
         let mut state = LayerExpandState::new(d);
         let whole_iso = trace_iso.filter(|&iso_id| {
             !ids.contains(&iso_id)
@@ -1090,19 +1382,28 @@ pub(crate) fn try_ungroup_trace(s: &mut Session, ids: &[NodeId]) -> Result<bool>
         if let Some(iso_id) = whole_iso {
             let new_sel = ungroup_isolated_trace_container(d, &mut state, iso_id, ids)?;
             sel.set(new_sel);
-            return Ok(state.open);
+            return Ok((state.open, None));
         }
         let mut ungrouped = Vec::new();
         let mut new_sel = Vec::new();
+        let mut next_iso = None;
         for &id in ids {
-            if let Some(entry) = ungroup_one_trace_target(d, &mut state, trace_iso, id, &mut new_sel) {
+            if let Some(entry) = ungroup_one_trace_target(d, &mut state, trace_iso, id, &mut new_sel, &mut next_iso) {
                 ungrouped.push(entry);
             }
         }
         d.insert_beside(ungrouped, true)?;
         sel.set(new_sel);
-        Ok(state.open)
+        Ok((state.open, next_iso))
     })?;
+    if let Some(iso) = next_iso
+        && let Ok(st) = s.doc_mut()
+        && st.doc.node(iso).is_some()
+        && st.isolation != Some(iso)
+    {
+        st.isolation = Some(iso);
+        st.revision += 1;
+    }
     open_layer_rows(s, &open_layers)?;
     Ok(true)
 }
@@ -1124,18 +1425,16 @@ fn should_split_released_compound_into_layers(d: &Document, id: NodeId) -> Optio
 
 /// Apply `object.compoundPath.release` replacements, wrapping each released subpath in its own
 /// sublayer when releasing a compound path inside an expanded/ungrouped trace component layer.
-pub(crate) fn apply_compound_release(d: &mut Document, entries: Vec<(NodeId, Vec<Node>)>) -> Result<Vec<NodeId>> {
+pub(crate) fn apply_compound_release(
+    d: &mut Document,
+    entries: Vec<(NodeId, Vec<Node>)>,
+    prev_iso: Option<NodeId>,
+) -> Result<(Vec<NodeId>, Option<NodeId>)> {
     let mut state = LayerExpandState::new(d);
     let mut mapped = Vec::with_capacity(entries.len());
+    let mut next_iso = None;
     for (id, parts) in entries {
         if let Some(replace_target) = should_split_released_compound_into_layers(d, id) {
-            let open_root = if replace_target == id { d.parent_of(id) } else { d.parent_of(replace_target) };
-            if let Some(root) = open_root {
-                if let Some(anc) = d.ancestry(root) {
-                    state.open.extend(anc);
-                }
-                state.open.push(root);
-            }
             let layers: Vec<Node> = parts
                 .into_iter()
                 .map(|part| {
@@ -1144,13 +1443,35 @@ pub(crate) fn apply_compound_release(d: &mut Document, entries: Vec<(NodeId, Vec
                     Arc::try_unwrap(layer).unwrap_or_else(|a| (*a).clone())
                 })
                 .collect();
-            mapped.push((replace_target, layers));
+            if replace_target != id && (prev_iso == Some(replace_target) || prev_iso == Some(id)) {
+                if let Some(anc) = d.ancestry(replace_target) {
+                    state.open.extend(anc);
+                }
+                state.open.push(replace_target);
+                next_iso = Some(replace_target);
+                mapped.push((id, layers));
+            } else {
+                let open_root = if replace_target == id { d.parent_of(id) } else { d.parent_of(replace_target) };
+                if let Some(root) = open_root {
+                    if let Some(anc) = d.ancestry(root) {
+                        state.open.extend(anc);
+                    }
+                    state.open.push(root);
+                }
+                if replace_target == id && prev_iso == Some(id) {
+                    next_iso = d.parent_of(id);
+                }
+                mapped.push((replace_target, layers));
+            }
         } else {
+            if prev_iso == Some(id) {
+                next_iso = d.parent_of(id).filter(|p| !d.layers.iter().any(|l| l.id == *p));
+            }
             mapped.push((id, parts));
         }
     }
     d.insert_beside(mapped, true)?;
-    Ok(state.open)
+    Ok((state.open, next_iso))
 }
 
 /// Open any Layers panel rows populated by trace or compound layer expansion.

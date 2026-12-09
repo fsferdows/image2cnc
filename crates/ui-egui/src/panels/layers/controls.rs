@@ -581,8 +581,9 @@ fn listed_current_layer(st: &vectorcraft_engine::DocState) -> Option<NodeId> {
 pub(crate) fn new_layer_unlisted(st: &vectorcraft_engine::DocState, sublayer: bool, top: bool) -> bool {
     let Some(root) = st.isolation.filter(|i| st.doc.node(*i).is_some()) else { return false };
     if sublayer {
-        let row = st.highlighted_rows().last().and_then(|r| st.doc.layer_containing(*r));
-        !row.or(st.current_layer()).is_some_and(|p| in_isolated_art(st, p))
+        let row = st.highlighted_rows().last().and_then(|r| st.doc.layer_containing(*r)).filter(|p| in_isolated_art(st, *p));
+        let fallback = row.or_else(|| st.current_layer().filter(|p| in_isolated_art(st, *p))).or_else(|| st.doc.layer_containing(root));
+        !fallback.is_some_and(|p| in_isolated_art(st, p))
     } else {
         top || !st.current_layer().is_some_and(|c| c != root && in_isolated_art(st, c))
     }

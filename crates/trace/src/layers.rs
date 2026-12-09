@@ -141,10 +141,7 @@ impl Layers<'_> {
                 .map_or_else(|| (f64::from(p[0]) * 299.0 + f64::from(p[1]) * 587.0 + f64::from(p[2]) * 114.0) / 1000.0, f64::from)
         };
         let opaque_luma = |k: i32| {
-            c.at(k)
-                .and_then(|i| self.img.rgba.get(i * 4..i * 4 + 4).map(|p| (i, p)))
-                .filter(|(_, p)| p[3] >= 128)
-                .map(|(i, p)| bw_pixel_tone(i, p))
+            c.at(k).and_then(|i| self.img.rgba.get(i * 4..i * 4 + 4).map(|p| (i, p))).filter(|(_, p)| p[3] >= 128).map(|(i, p)| bw_pixel_tone(i, p))
         };
         let black = if bw { (-3..=4).filter_map(opaque_luma).fold(f64::INFINITY, f64::min).min(self.bw_tones[1]) } else { self.bw_tones[1] };
         let white = if bw {
@@ -178,7 +175,11 @@ impl Layers<'_> {
                 let a = c.at(k).and_then(|i| self.img.rgba.get(i * 4 + 3)).map_or(0.0, |&v| f64::from(v) / 255.0);
                 return if ra == TRANSPARENT { 1.0 - a } else { a };
             }
-            let Some((i, [r, g, b, a])) = c.at(k).and_then(|i| self.img.rgba.get(i * 4..i * 4 + 4).and_then(|s| Some((i, <[u8; 4]>::try_from(s).ok()?)))) else { return 0.0 };
+            let Some((i, [r, g, b, a])) =
+                c.at(k).and_then(|i| self.img.rgba.get(i * 4..i * 4 + 4).and_then(|s| Some((i, <[u8; 4]>::try_from(s).ok()?))))
+            else {
+                return 0.0;
+            };
             let p = if gray { [f64::from(super::quantize::luma([r, g, b, a])); 3] } else { [f64::from(r), f64::from(g), f64::from(b)] };
             let p = if bw { [bw_pixel_tone(i, &[r, g, b, a]); 3] } else { p };
             1.0 - ((0..3).map(|k| (p[k] - ca[k]) * d[k]).sum::<f64>() / len2).clamp(0.0, 1.0)
