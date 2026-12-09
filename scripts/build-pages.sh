@@ -50,7 +50,7 @@ fi
 
 # 4. Build optimized WebAssembly bundle -> dist/web
 rm -rf "$ROOT/dist/web"
-(cd "$ROOT/apps/vectorcraft-web" && trunk build --release)
+(cd "$ROOT/apps/vectorcraft-web" && trunk build --release --cargo-profile web-release)
 
 # 5. Copy Cloudflare Pages headers rules and verify Pages 25 MiB per-file limit
 cp "$ROOT/packaging/web/_headers" "$ROOT/dist/web/_headers"

@@ -1,6 +1,6 @@
 [package]
 name = "vectorcraft-web"
-description = "VectorCraft in the browser (eframe web runner, WebGL2 default with optional WebGPU)"
+description = "VectorCraft in the browser (eframe web runner, direct WebGL2)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,8 +24,8 @@ egui_extras = { workspace = true }
 log = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# `glow` provides fast direct WebGL2 across Windows/Linux/macOS; `wgpu` remains available via `?webgpu`.
-eframe = { workspace = true, features = ["default_fonts", "glow", "wgpu", "accesskit"] }
+# `glow` gives fast direct WebGL2 across Windows/Linux/macOS browsers without WebGPU/naga bloat.
+eframe = { workspace = true, features = ["default_fonts", "glow", "accesskit"] }
 # The page command API (storytold/craft-libs#413): the request plumbing behind window.vectorcraft.
 craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "51fcc3b0413af193db952df28dffae2321745703", version = "0.1.0" }
 

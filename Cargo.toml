@@ -192,6 +192,54 @@ debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
 
+# Browser WebAssembly release profile: optimize cold decoders/UI chrome for download size (`"z"`)
+# while compiling hot rasterizer, trace, geometry, and egui paint loops for speed + SIMD128 (`3`).
+[profile.web-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.web-release.package.vello_cpu]
+opt-level = 3
+
+[profile.web-release.package.vello_common]
+opt-level = 3
+
+[profile.web-release.package.fearless_simd]
+opt-level = 3
+
+[profile.web-release.package.kurbo]
+opt-level = 3
+
+[profile.web-release.package.epaint]
+opt-level = 3
+
+[profile.web-release.package.egui]
+opt-level = 3
+
+[profile.web-release.package.egui_glow]
+opt-level = 3
+
+[profile.web-release.package.glow]
+opt-level = 3
+
+[profile.web-release.package.vectorcraft-geom]
+opt-level = 3
+
+[profile.web-release.package.vectorcraft-render]
+opt-level = 3
+
+[profile.web-release.package.vectorcraft-trace]
+opt-level = 3
+
+[profile.web-release.package.vectorcraft-doc]
+opt-level = 3
+
+[profile.web-release.package.vectorcraft-effects]
+opt-level = 2
+
 [patch.crates-io]
 hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "51fcc3b0413af193db952df28dffae2321745703" }
 hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "51fcc3b0413af193db952df28dffae2321745703" }

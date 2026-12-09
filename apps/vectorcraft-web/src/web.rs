@@ -129,13 +129,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 let loss = GraphicsLoss::default();
                 watch_canvas(&page, &loss, ctx);
                 track_viewport_resize(ctx);
-                if let Some(rs) = &cc.wgpu_render_state {
-                    log::info!("vectorcraft-web: wgpu backend {:?}", rs.adapter.get_info().backend);
-                    let (loss, ctx) = (loss.clone(), ctx.clone());
-                    rs.device.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));
-                } else {
-                    log::info!("vectorcraft-web: WebGL backend");
-                }
+                log::info!("vectorcraft-web: WebGL backend");
                 host.pasted.borrow_mut().ctx = Some(ctx.clone());
                 *host.ctx.borrow_mut() = Some(ctx.clone());
                 // PLAN: assumed `SharedPointers::pen(&self) -> PenSource` (shell-w13's `pencil.rs`), in place of `stylus()`.
@@ -189,7 +183,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 el.remove();
             }
         }
-        (Err(e), None) => notice(&[&format!("Image2cnc failed to start: {}", js_err(e)), "A browser with WebGPU or WebGL2 is required."]),
+        (Err(e), None) => notice(&[&format!("Image2cnc failed to start: {}", js_err(e)), "A browser with WebGL2 is required."]),
         (Err(e), Some(kept)) => {
             log::error!("vectorcraft-web: couldn't restart the graphics: {}", js_err(e));
             give_up(slot.borrow_mut().take(), kept);
@@ -197,23 +191,15 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
     }
 }
 
-/// The runner's options: WebGL2 via `glow` by default (`dithering` off to avoid extra fragment
-/// work on integrated or software GPUs); `?webgpu` opts into WebGPU with low-power adapter
-/// preference, and `?webgl` keeps WebGL2.
+/// The runner's options: direct WebGL2 via `glow` with `dithering` off to save fragment ALU work
+/// across integrated/software GPUs (`?webgl` stays supported).
 fn web_options() -> eframe::WebOptions {
-    let mut options = eframe::WebOptions {
+    eframe::WebOptions {
         dithering: false,
         renderer: eframe::Renderer::Glow,
         webgl_context_option: eframe::WebGlContextOption::BestFirst,
         ..Default::default()
-    };
-    if query().contains("webgpu") {
-        options.renderer = eframe::Renderer::Wgpu;
-        if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
-            create.power_preference = eframe::wgpu::PowerPreference::LowPower;
-        }
     }
-    options
 }
 
 /// Tell the UI the browser's languages (`?lang=es` in the address first, as `VECTORCRAFT_LOCALE`
@@ -322,8 +308,7 @@ fn track_viewport_resize(ctx: &egui::Context) {
     on_resize.forget();
 }
 
-/// Report the loss of `canvas`'s WebGL context to `loss` (WebGPU devices report theirs through
-/// wgpu).
+/// Report the loss of `canvas`'s WebGL context to `loss`.
 fn watch_canvas(canvas: &web_sys::HtmlCanvasElement, loss: &GraphicsLoss, ctx: &egui::Context) {
     let (loss, ctx) = (loss.clone(), ctx.clone());
     let on_lost = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
