@@ -329,6 +329,11 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo, c
             } else {
                 items.push((tl!("Unite"), "squares-unite", "object.pathfinder.unite", none()));
             }
+            if vectorcraft_engine::cmd::isolated_trace_container_for_selection(&st.doc, &st.selection.objects, st.isolation).is_some()
+                && crate::menus::enabled(app, "object.isolate")
+            {
+                items.push((tl!("Isolate"), "square-dashed", "object.isolate", none()));
+            }
         } else if is_trace {
             items.push((tl!("Expand"), "maximize-2", "imageTrace.expand", json!({"layers": true})));
             items.push((tl!("Ungroup"), "ungroup", "object.ungroup", none()));

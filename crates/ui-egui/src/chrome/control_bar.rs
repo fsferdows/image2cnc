@@ -228,6 +228,12 @@ fn isolation_action(app: &VectorcraftApp) -> Option<(&'static str, &'static str,
             ("chevron-left", tl!("Exit Isolation Mode"), "object.exitIsolation")
         });
     }
+    if let Some(trace_id) = vectorcraft_engine::cmd::isolated_trace_container_for_selection(&st.doc, &st.selection.objects, st.isolation)
+        && st.doc.node(trace_id).is_some_and(|n| vectorcraft_tools::select::isolates(&n.kind))
+        && vectorcraft_doc::live::envelope_of(&st.doc, trace_id).is_none()
+    {
+        return Some(("square-dashed", tl!("Isolate Selected Object"), "object.isolate"));
+    }
     let [one] = st.selection.objects[..] else { return None };
     let isolates =
         st.doc.node(one).is_some_and(|n| vectorcraft_tools::select::isolates(&n.kind)) && vectorcraft_doc::live::envelope_of(&st.doc, one).is_none();

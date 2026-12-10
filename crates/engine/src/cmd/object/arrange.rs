@@ -336,7 +336,11 @@ pub(super) fn show_all(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "object.isolate")?
-        .or_else(|| s.active().and_then(|d| d.selection.objects.first().copied()))
+        .or_else(|| {
+            let st = s.active()?;
+            crate::cmd::isolated_trace_container_for_selection(&st.doc, &st.selection.objects, st.isolation)
+                .or_else(|| st.selection.objects.first().copied())
+        })
         .ok_or_else(|| bad("object.isolate", "missing id"))?;
     let guides_locked = s.menu.guides_locked;
     let (isolation, prev) = {

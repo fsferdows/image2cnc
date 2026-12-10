@@ -95,4 +95,6 @@ use raster::fit_size;
 pub use raster::{MAX_PIXELS, MAX_SOURCE_PIXELS, Raster, TraceError};
 
 #[cfg(test)]
+mod bw_accuracy_tests;
+#[cfg(test)]
 mod tests;

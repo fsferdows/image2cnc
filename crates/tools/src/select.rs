@@ -1649,11 +1649,12 @@ fn holder_chain(cx: &ToolContext, id: NodeId) -> Vec<NodeId> {
     let isolated = cx.isolation.and_then(|s| a.iter().position(|n| *n == s));
     let contents =
         a.iter().rposition(|n| cx.doc.node(*n).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Envelope { editing: true, .. })));
-    // Below the isolated object or the envelope, the child holding `id` is the top object, a
-    // sublayer included; elsewhere layers and sublayers are skipped.
+    let layers = a.iter().take_while(|n| cx.doc.node(**n).is_some_and(|n| n.is_layer())).count();
+    // Below the isolated object or the envelope, the child holding `id` is the top object,
+    // skipping nested sublayers; elsewhere layers and sublayers are skipped.
     let chain: Vec<NodeId> = match isolated.max(contents) {
-        Some(i) => a.iter().skip(i + 1).copied().collect(),
-        None => a.iter().copied().skip_while(|n| cx.doc.node(*n).is_some_and(|n| n.is_layer())).collect(),
+        Some(i) => a.iter().skip((i + 1).max(layers)).copied().collect(),
+        None => a.iter().skip(layers).copied().collect(),
     };
     if chain.is_empty() { vec![id] } else { chain }
 }
@@ -1729,9 +1730,10 @@ fn global_edit_member(cx: &ToolContext, h: &Hit) -> Option<NodeId> {
 }
 
 /// Can a click make `id` the key object? `select.key` takes only a selected top-level object. In
-/// isolation mode a click can pick a sublayer (inside an isolated layer), a compound-path member
-/// (inside an isolated compound path) or an object inside another selected object (inside an
-/// isolated group that is also selected), and `select.key` returns an error for all three.
+/// isolation mode a click can pick an object inside a selected sublayer (inside an isolated layer),
+/// a compound-path member (inside an isolated compound path) or an object inside another selected
+/// object (inside an isolated group that is also selected), and `select.key` returns an error for
+/// all three.
 fn can_be_key(cx: &ToolContext, id: NodeId) -> bool {
     let inside_selected = cx.doc.ancestry(id).unwrap_or_default().iter().any(|a| *a != id && cx.selection.contains(*a));
     // `paint_owner` returns a compound-path member's compound path.
@@ -1905,6 +1907,20 @@ impl SelectionTool {
         }
         // A double-click edits what is drawn: not a clipping path's outline.
         if let Some(h) = hit_test(cx.doc, p, cx.hit_options()) {
+            // Outside an expanded Image Trace container layer, double-clicking first isolates the
+            // Image Trace layer so each component layer's shape can be selected independently.
+            if cx.double_click_isolate {
+                let after = cx.isolation.and_then(|s| h.ancestry.iter().position(|id| *id == s)).map_or(1, |i| i + 1);
+                if let Some(&trace_layer) = h
+                    .ancestry
+                    .get(after..h.layers)
+                    .into_iter()
+                    .flatten()
+                    .find(|id| cx.doc.node(**id).is_some_and(|n| n.is_layer() && n.name.as_deref() == Some("Image Trace")))
+                {
+                    return vec![Action::Exec("object.isolate".into(), json!({ "id": trace_layer.0 }))];
+                }
+            }
             let top = h.top_object(cx.isolation);
             if cx.doc.node(top).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))) {
                 return vec![Action::SwitchTool("type".into())];

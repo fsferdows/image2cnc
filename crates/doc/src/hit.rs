@@ -35,7 +35,8 @@ pub struct Hit {
 
 impl Hit {
     /// The object the Selection tool selects: the child of the layer (the outermost group).
-    /// Inside isolation mode (`scope`), the child of the isolated container instead.
+    /// Inside isolation mode (`scope`), the child of the isolated container instead, still
+    /// skipping nested sublayers (layers are not objects).
     pub fn top_object(&self, scope: Option<NodeId>) -> NodeId {
         // A single object isolated: it is the only object.
         if scope == Some(self.leaf) {
@@ -44,7 +45,7 @@ impl Hit {
         // The innermost of the isolated container and an envelope whose contents are edited.
         let at = |s: Option<NodeId>| s.and_then(|s| self.ancestry.iter().position(|x| *x == s));
         if let Some(i) = at(scope).max(at(self.contents_of)) {
-            return self.ancestry.get(i + 1).copied().unwrap_or(self.leaf);
+            return self.ancestry.get((i + 1).max(self.layers)).copied().unwrap_or(self.leaf);
         }
         // Skip layers and sublayers: they are not objects.
         self.ancestry.get(self.layers.max(1)).copied().unwrap_or(self.leaf)
@@ -2676,6 +2677,9 @@ fn marquee_with(
         // Isolated art whose layer, or a group around it, was locked or hidden afterwards: the
         // marquee touches none of it, as clicks don't (#5309).
         Some(s) if !doc.is_editable(s.id) => vec![],
+        // An isolated layer/sublayer looks through nested sublayers, while editing past its own
+        // clipping mask (if any) as other isolated containers do.
+        Some(s) if s.is_layer() => layer_objects_in(s, &symbols, r, outline || previews_off(s), rules, None, false),
         Some(s) => match s.children() {
             Some(c) => {
                 // In an isolated clip group, its members by their own geometry, as clicks take
@@ -2712,10 +2716,21 @@ fn marquee_with(
     /// comes with the objects that art touches ([`touched_in_art`]), `drawn` when a layer around
     /// `l` has such effects.
     fn layer_objects<'a>(l: &'a Node, s: &SymbolBoxes, r: Rect, outline: bool, rules: Rules, drawn: Option<Rc<HashSet<NodeId>>>) -> Vec<Top<'a>> {
+        layer_objects_in(l, s, r, outline, rules, drawn, true)
+    }
+    fn layer_objects_in<'a>(
+        l: &'a Node,
+        s: &SymbolBoxes,
+        r: Rect,
+        outline: bool,
+        rules: Rules,
+        drawn: Option<Rc<HashSet<NodeId>>>,
+        clip_self: bool,
+    ) -> Vec<Top<'a>> {
         let mut out = vec![];
         let outline = outline || previews_off(l);
-        let drawn = drawn.or_else(|| touched_in_art(l, s, r, rules, outline));
-        let inner = marquee_in_parent(l, r, outline);
+        let drawn = drawn.or_else(|| if !clip_self && l.clips() { None } else { touched_in_art(l, s, r, rules, outline) });
+        let inner = if clip_self { marquee_in_parent(l, r, outline) } else { Some(r) };
         for (i, c) in l.children().into_iter().flatten().enumerate() {
             if c.is_layer() {
                 if let Some(inner) = if drawn.is_some() { Some(r) } else { inner }
@@ -2723,12 +2738,12 @@ fn marquee_with(
                     && !c.locked
                     && !c.is_template()
                 {
-                    out.extend(layer_objects(c, s, inner, outline, rules, drawn.clone()));
+                    out.extend(layer_objects_in(c, s, inner, outline, rules, drawn.clone(), true));
                 }
             } else if !c.is_ruler_guide() {
                 if drawn.is_some() {
                     out.push((c, Some(r), outline, None, drawn.clone()));
-                } else if i == 0 && l.clips() {
+                } else if clip_self && i == 0 && l.clips() {
                     out.push((c, mask_marquee(l, r), outline, Some(r), None));
                 } else if inner.is_some() {
                     out.push((c, inner, outline, None, None));

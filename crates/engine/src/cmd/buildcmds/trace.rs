@@ -1021,6 +1021,27 @@ fn trace_iso_root(st: &crate::DocState) -> Option<NodeId> {
     (d.node(iso).is_some_and(is_trace_container) || has_trace_ancestor(d, iso)).then_some(iso)
 }
 
+/// Shared un-isolated `"Image Trace"` container layer holding every node in a multi-object
+/// selection (such as the leaves selected right after `imageTrace.expand` with `layers: true`).
+pub fn isolated_trace_container_for_selection(d: &Document, ids: &[NodeId], isolation: Option<NodeId>) -> Option<NodeId> {
+    if ids.len() <= 1 {
+        return None;
+    }
+    let trace_id = d
+        .ancestry(ids[0])?
+        .into_iter()
+        .skip(1)
+        .take_while(|aid| d.node(*aid).is_some_and(Node::is_layer))
+        .find(|aid| d.node(*aid).is_some_and(is_trace_layer))?;
+    if !d.is_editable(trace_id) {
+        return None;
+    }
+    if isolation.is_some_and(|iso| iso == trace_id || !d.ancestry(trace_id).is_some_and(|a| a.contains(&iso))) {
+        return None;
+    }
+    ids[1..].iter().all(|id| d.ancestry(*id).is_some_and(|a| a.contains(&trace_id))).then_some(trace_id)
+}
+
 fn collect_flat_trace_items(node: Arc<Node>, out: &mut Vec<Arc<Node>>) {
     if matches!(node.kind, NodeKind::Image(_)) {
         return;

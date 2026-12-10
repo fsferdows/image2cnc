@@ -1729,9 +1729,10 @@ fn a_click_on_a_selected_object_makes_it_the_key() {
 }
 
 /// In isolation mode a click makes only a selected top-level object the key, as `select.key`
-/// takes no other: a click on a sublayer's art inside an isolated layer picks the sublayer,
-/// a click inside an isolated group that is also selected picks an object inside it, and a
-/// click inside an isolated compound path picks a member.
+/// takes no other: a click inside an isolated layer with a selected sublayer holding `a` keeps
+/// `a` from being a key object while selecting `a` when `sub` is selected alone, a click inside an
+/// isolated group that is also selected picks an object inside it, and a click inside an isolated
+/// compound path picks a member.
 #[test]
 fn a_click_makes_only_a_selected_top_level_object_the_key() {
     use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind};
@@ -1745,7 +1746,8 @@ fn a_click_makes_only_a_selected_top_level_object_the_key() {
     };
     let path = |id: NodeId, r: Rect| Node::path(id, shapes::rectangle(r), Appearance::default_art());
     let (under, beside) = (Rect::new(100.0, 100.0, 200.0, 200.0), Rect::new(300.0, 300.0, 340.0, 340.0));
-    // An isolated layer whose art under the click is in a sublayer.
+    // An isolated layer whose art under the click is in a sublayer: clicking picks `a` itself,
+    // and when the enclosing sublayer is also selected `a` cannot become the key object.
     let mut d = Document::new(500.0, 500.0);
     let l = d.layers[0].id;
     let (sub, a, b) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
@@ -1754,8 +1756,13 @@ fn a_click_makes_only_a_selected_top_level_object_the_key() {
     d.insert(Some(l), 1, path(b, beside)).unwrap();
     let mut s = Selection::default();
     s.add(sub);
+    s.add(a);
     s.add(b);
-    assert!(click(&d, &s, l).is_empty(), "a sublayer is not a key object");
+    assert!(click(&d, &s, l).is_empty(), "an object inside a selected sublayer is not a key object");
+    let mut s_art = Selection::default();
+    s_art.add(a);
+    s_art.add(b);
+    assert_eq!(click(&d, &s_art, l), vec![Action::Exec("select.key".into(), json!({"id": a.0}))]);
     // An isolated group that is also selected.
     let mut d = Document::new(500.0, 500.0);
     let l = d.layers[0].id;
@@ -2949,6 +2956,74 @@ fn a_double_click_on_a_symbol_instance_edits_its_symbol() {
     });
     assert_eq!(double(&d, Some(l), 300.0, 300.0), vec![]);
     assert_eq!(double(&d, Some(l), 450.0, 50.0), vec![Action::Exec("object.exitIsolation".into(), json!({}))]);
+}
+
+/// Double-clicking an expanded Image Trace layer first isolates the `"Image Trace"` container
+/// layer rather than jumping into one component shape; once isolated, clicks and marquees select
+/// individual traced component shapes independently, and a second double-click enters a compound
+/// path when desired.
+#[test]
+fn double_clicking_expanded_image_trace_isolates_container_and_selects_individual_components() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind};
+    use vectorcraft_geom::{FillRule, shapes};
+
+    let mut d = Document::new(500.0, 500.0);
+    let root = d.layers[0].id;
+    let trace = d.alloc_id();
+    d.insert(Some(root), 0, Node::layer(trace, "Image Trace", LayerColor::Preset(1))).unwrap();
+    let (sub1, sub2) = (d.alloc_id(), d.alloc_id());
+    d.insert(Some(trace), 0, Node::layer(sub1, "Path 1", LayerColor::Preset(2))).unwrap();
+    d.insert(Some(trace), 1, Node::layer(sub2, "Compound 1", LayerColor::Preset(3))).unwrap();
+    let p1 = d.alloc_id();
+    d.insert(Some(sub1), 0, Node::path(p1, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art())).unwrap();
+    let (comp, m1, m2) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let mut ring = Node::new(
+        comp,
+        NodeKind::Compound {
+            children: vec![
+                Arc::new(Node::path(m1, shapes::rectangle(Rect::new(120.0, 20.0, 200.0, 80.0)), Appearance::default())),
+                Arc::new(Node::path(m2, shapes::rectangle(Rect::new(140.0, 35.0, 180.0, 65.0)), Appearance::default())),
+            ],
+            rule: FillRule::EvenOdd,
+        },
+    );
+    ring.appearance = Appearance::default_art().into();
+    d.insert(Some(sub2), 0, ring).unwrap();
+
+    let (s, p) = (Selection::default(), paint());
+    let double = |isolation: Option<NodeId>, x: f64, y: f64| {
+        let c = ToolContext { isolation, ..cx(&d, &s, &p) };
+        SelectionTool::default().pointer(&c, &ev(PointerKind::DoubleClick, x, y))
+    };
+
+    // Outside isolation: double-clicking anywhere on the trace isolates `Image Trace`.
+    assert_eq!(double(None, 50.0, 50.0), vec![Action::Exec("object.isolate".into(), json!({"id": trace.0}))]);
+    assert_eq!(double(None, 130.0, 50.0), vec![Action::Exec("object.isolate".into(), json!({"id": trace.0}))]);
+
+    // Inside `Image Trace` isolation: clicking and marqueeing select each component individually.
+    let iso_cx = ToolContext { isolation: Some(trace), ..cx(&d, &s, &p) };
+    let mut tool = SelectionTool::default();
+    let down = tool.pointer(&iso_cx, &ev(PointerKind::Down, 50.0, 50.0));
+    assert_eq!(down, vec![Action::Exec("select.set".into(), json!({"ids": [p1.0]}))]);
+    assert!(tool.pointer(&iso_cx, &ev(PointerKind::Up, 50.0, 50.0)).is_empty());
+
+    let mut sel_p1 = Selection::default();
+    sel_p1.add(p1);
+    let iso_shift_cx = ToolContext { isolation: Some(trace), ..cx(&d, &sel_p1, &p) };
+    assert_eq!(
+        tool.pointer(&iso_shift_cx, &ev(PointerKind::Down, 130.0, 50.0).with_mods(Mods { shift: true, ..Mods::default() })),
+        vec![Action::Exec("select.toggle".into(), json!({"id": comp.0}))],
+    );
+    assert!(tool.pointer(&iso_shift_cx, &ev(PointerKind::Up, 130.0, 50.0).with_mods(Mods { shift: true, ..Mods::default() })).is_empty());
+
+    // Marquee inside `Image Trace` selects `[p1, comp]`, not sublayers `sub1`/`sub2`.
+    tool.pointer(&iso_cx, &ev(PointerKind::Down, 10.0, 10.0));
+    tool.pointer(&iso_cx, &ev(PointerKind::Drag, 210.0, 90.0));
+    assert_eq!(tool.pointer(&iso_cx, &ev(PointerKind::Up, 210.0, 90.0)), vec![Action::Exec("select.set".into(), json!({"ids": [p1.0, comp.0]}))]);
+
+    // Second double-click inside `Image Trace` enters the compound path when desired.
+    assert_eq!(double(Some(trace), 130.0, 50.0), vec![Action::Exec("object.isolate".into(), json!({"id": comp.0}))]);
 }
 
 /// #4891 for the Selection tool: a press on a selected object's centre point (Attributes › Show

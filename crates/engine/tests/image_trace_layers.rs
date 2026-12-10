@@ -461,3 +461,63 @@ fn isolating_expanded_trace_sublayers_and_keeping_isolation_on_release_or_sublay
     assert_eq!(s.doc().unwrap().isolation, Some(left_comp_layer), "release inside sublayer keeps sublayer isolated");
     assert_eq!(s.doc().unwrap().selection.objects.len(), 2, "inner hole and outer contour release cleanly");
 }
+
+#[test]
+fn isolating_expanded_trace_via_shortcut_or_double_click_allows_selecting_every_layer_separately() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+    let mut s = new_doc_with_art(128, 100, two_holed_islands_art);
+    let trace_id =
+        NodeId(s.execute("imageTrace.make", &json!({"params": {"mode": "blackAndWhite", "threshold": 128}})).unwrap()["id"].as_u64().unwrap());
+    s.execute("imageTrace.expand", &json!({"id": trace_id.0, "layers": true})).unwrap();
+
+    // Right after expand, all traced leaves are selected inside `Image Trace`.
+    assert!(s.doc().unwrap().selection.objects.len() >= 2);
+    assert_eq!(s.doc().unwrap().isolation, None);
+
+    // Calling `object.isolate` without an explicit id isolates `Image Trace` rather than only one leaf.
+    s.execute("object.isolate", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(trace_id));
+
+    let view = vectorcraft_engine::ViewInfo::default();
+    s.select_tool("selection", view).unwrap();
+    let click = |s: &mut Session, pt: Point, mods: Mods| {
+        let ev = |kind| PointerEvent { kind, pos: pt, mods, backquote: false, pressure: 1.0, pen: None };
+        s.pointer(&ev(PointerKind::Down), view).unwrap();
+        s.pointer(&ev(PointerKind::Up), view).unwrap();
+    };
+
+    // Clicking each traced island inside isolated `Image Trace` selects that island's leaf object,
+    // not its sublayer wrapper, and Shift+click builds a multi-component selection.
+    click(&mut s, Point::new(18.0, 50.0), Mods::default());
+    let sel_left = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(sel_left.len(), 1);
+    assert!(!node(&s, sel_left[0]).is_layer(), "must select left shape object, not sublayer");
+
+    click(&mut s, Point::new(76.0, 50.0), Mods::default());
+    let sel_right = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(sel_right.len(), 1);
+    assert!(!node(&s, sel_right[0]).is_layer(), "must select right shape object, not sublayer");
+    assert_ne!(sel_left[0], sel_right[0]);
+
+    click(&mut s, Point::new(18.0, 50.0), Mods { shift: true, ..Mods::default() });
+    let both = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&sel_left[0]) && both.contains(&sel_right[0]));
+
+    // Exiting isolation and double-clicking the canvas enters `Image Trace` on the first double-click,
+    // rather than jumping straight into a single leaf component.
+    s.execute("object.exitIsolation", &json!({"all": true})).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, None);
+    let dbl = |kind| PointerEvent { kind, pos: Point::new(18.0, 50.0), mods: Mods::default(), backquote: false, pressure: 1.0, pen: None };
+    s.pointer(&dbl(PointerKind::Down), view).unwrap();
+    s.pointer(&dbl(PointerKind::Up), view).unwrap();
+    s.pointer(&dbl(PointerKind::DoubleClick), view).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(trace_id));
+
+    // A second double-click on the ring inside `Image Trace` descends into its Compound path.
+    s.pointer(&dbl(PointerKind::Down), view).unwrap();
+    s.pointer(&dbl(PointerKind::Up), view).unwrap();
+    s.pointer(&dbl(PointerKind::DoubleClick), view).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(sel_left[0]));
+}

@@ -1803,6 +1803,34 @@ fn sublayers_are_not_objects() {
     assert!(hit_test(&d, Point::new(0.5, 25.0), HitOptions::default()).is_some());
 }
 
+/// Isolating a layer holding nested component sublayers (as an expanded Image Trace layer does)
+/// still selects and marquees the art objects inside those sublayers rather than their sublayer
+/// wrappers; isolating a leaf sublayer directly still selects its art object.
+#[test]
+fn isolated_layer_clicks_and_marquees_skip_nested_sublayers() {
+    let mut d = Document::new(200.0, 200.0);
+    let root = d.layers[0].id;
+    let trace = d.alloc_id();
+    d.insert(Some(root), 0, Node::layer(trace, "Image Trace", crate::LayerColor::Preset(1))).unwrap();
+    let sub1 = d.alloc_id();
+    let sub2 = d.alloc_id();
+    d.insert(Some(trace), 0, Node::layer(sub1, "Path 1", crate::LayerColor::Preset(2))).unwrap();
+    d.insert(Some(trace), 1, Node::layer(sub2, "Path 2", crate::LayerColor::Preset(3))).unwrap();
+    let a = d.alloc_id();
+    let b = d.alloc_id();
+    d.insert(Some(sub1), 0, Node::path(a, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)), Appearance::default_art())).unwrap();
+    d.insert(Some(sub2), 0, Node::path(b, shapes::rectangle(Rect::new(100.0, 10.0, 140.0, 50.0)), Appearance::default_art())).unwrap();
+
+    let h_a = hit_test(&d, Point::new(25.0, 25.0), HitOptions { scope: Some(trace), ..HitOptions::default() }).unwrap();
+    let h_b = hit_test(&d, Point::new(120.0, 25.0), HitOptions { scope: Some(trace), ..HitOptions::default() }).unwrap();
+    assert_eq!(h_a.top_object(Some(trace)), a);
+    assert_eq!(h_b.top_object(Some(trace)), b);
+    assert_eq!(h_a.top_object(Some(root)), a);
+    assert_eq!(h_a.top_object(Some(sub1)), a);
+    assert_eq!(marquee(&d, Rect::new(0.0, 0.0, 150.0, 60.0), Some(trace), false), vec![a, b]);
+    assert_eq!(marquee(&d, Rect::new(0.0, 0.0, 150.0, 60.0), Some(sub1), false), vec![a]);
+}
+
 /// Object Selection by Path Only: a filled path or compound path hits on its outline only.
 #[test]
 fn path_only_leaves_out_fills() {

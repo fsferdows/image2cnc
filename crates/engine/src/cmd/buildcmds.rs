@@ -44,7 +44,7 @@ use shape_builder::{sb_copy_region, sb_merge, sb_regions};
 pub(crate) use trace::TracePresetChanges;
 pub use trace::{
     TRACE_PRESET_EXTS, TRACE_PRESET_FORMAT, TRACE_PRESET_MAX_BYTES, TracePreset, TracePresetChange, TraceRun, Traced, can_ungroup_trace,
-    image_trace_target,
+    image_trace_target, isolated_trace_container_for_selection,
 };
 pub(crate) use trace::{apply_compound_release, finish_layer_rows, try_ungroup_isolated_empty_trace, try_ungroup_trace};
 use trace::{

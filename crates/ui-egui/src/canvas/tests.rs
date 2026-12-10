@@ -5205,6 +5205,34 @@ fn the_task_bar_leaves_isolate_out_while_an_opacity_mask_is_edited() {
     assert_eq!(task_bar_actions(&mut app), ["Ungroup", "Duplicate"]);
 }
 
+/// An expanded Image Trace with all component leaves selected offers Isolate in the Contextual
+/// Task Bar, which enters isolation mode on the `"Image Trace"` parent layer.
+#[test]
+fn expanded_image_trace_selection_offers_isolate_in_the_task_bar() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.trace_runs.off_the_ui_thread = false;
+    app.session.execute("file.new", &json!({"width": 120, "height": 120})).unwrap();
+    app.select_tool("selection");
+    let img = image::RgbaImage::from_fn(80, 80, |x, y| {
+        if ((10..30).contains(&x) && (10..30).contains(&y)) || ((45..65).contains(&x) && (45..65).contains(&y)) {
+            image::Rgba([0, 0, 0, 255])
+        } else {
+            image::Rgba([255, 255, 255, 255])
+        }
+    });
+    let raw =
+        craft_image_codecs::Image::from_raw(80, 80, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.into_raw())
+            .unwrap();
+    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    app.run("file.place", json!({"name": "two.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    crate::menus::invoke(&mut app, "imageTrace.makeAndExpand", json!({"preset": "Default"}));
+    assert!(task_bar_actions(&mut app).contains(&"Isolate"));
+    app.run("object.isolate", json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    let iso = st.isolation.expect("isolated trace container");
+    assert_eq!(st.doc.node(iso).and_then(|n| n.name.as_deref()), Some("Image Trace"));
+}
+
 /// The names of the actions the Contextual Task Bar shows, in order; none while it isn't shown.
 fn task_bar_actions(app: &mut VectorcraftApp) -> Vec<&'static str> {
     offer(app).map(|o| o.actions.iter().map(|a| a.0).collect()).unwrap_or_default()

@@ -5,6 +5,7 @@ use crate::{Mode, Palette, Raster, TraceParams, parallel_map};
 
 mod bridge;
 mod bw;
+pub(crate) mod bw_adaptive;
 mod cut_edge;
 mod denoise;
 mod palette;

@@ -1559,4 +1559,39 @@ fn expand_button_and_menu_separate_components_into_editable_layers() {
     let parent = st.doc.node(chain[chain.len() - 3]).unwrap();
     assert!(parent.is_layer() && parent.name.as_deref() == Some("Image Trace"));
     assert!(parent.children().unwrap().len() >= 2 && parent.children().unwrap().iter().all(|c| c.is_layer()));
+
+    // `object.isolate` without an explicit id isolates the `"Image Trace"` container layer when all
+    // expanded component leaves are selected, so each component object selects independently.
+    let trace_layer_id = parent.id;
+    let first_leaf = st.selection.objects[0];
+    let second_leaf = st.selection.objects[1];
+    let pt1 = st.doc.node(first_leaf).and_then(|n| n.geometric_bounds()).unwrap().center();
+    let pt2 = st.doc.node(second_leaf).and_then(|n| n.geometric_bounds()).unwrap().center();
+    menu_app.run("object.isolate", json!({})).unwrap();
+    assert_eq!(menu_app.session.active().unwrap().isolation, Some(trace_layer_id));
+
+    let view = vectorcraft_engine::ViewInfo::default();
+    menu_app.select_tool("selection");
+    let click = |app: &mut VectorcraftApp, pt| {
+        let ev = |kind| vectorcraft_tools::PointerEvent {
+            kind,
+            pos: pt,
+            mods: vectorcraft_tools::Mods::default(),
+            backquote: false,
+            pressure: 1.0,
+            pen: None,
+        };
+        app.session.pointer(&ev(vectorcraft_tools::PointerKind::Down), view).unwrap();
+        app.session.pointer(&ev(vectorcraft_tools::PointerKind::Up), view).unwrap();
+    };
+    click(&mut menu_app, pt1);
+    let sel1 = menu_app.session.active().unwrap().selection.objects.clone();
+    assert_eq!(sel1, vec![first_leaf]);
+    assert!(!menu_app.session.active().unwrap().doc.node(sel1[0]).unwrap().is_layer());
+
+    click(&mut menu_app, pt2);
+    let sel2 = menu_app.session.active().unwrap().selection.objects.clone();
+    assert_eq!(sel2, vec![second_leaf]);
+    assert!(!menu_app.session.active().unwrap().doc.node(sel2[0]).unwrap().is_layer());
+    assert_ne!(sel1[0], sel2[0]);
 }

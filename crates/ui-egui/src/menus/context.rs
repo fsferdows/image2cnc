@@ -81,6 +81,11 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
             } else if matches!(one.kind, NodeKind::Path { .. }) {
                 v.push(c("Isolate Selected Path", "object.isolate"));
             }
+        } else if let Some(trace_id) = vectorcraft_engine::cmd::isolated_trace_container_for_selection(&st.doc, &st.selection.objects, st.isolation)
+            && let Some(trace_node) = st.doc.node(trace_id)
+            && isolatable(app, &st.doc, trace_node)
+        {
+            v.push(c("Isolate Selected Group", "object.isolate"));
         }
         if several {
             v.push(c("Group", "object.group"));

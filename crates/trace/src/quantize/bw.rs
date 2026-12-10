@@ -46,10 +46,18 @@ pub(crate) fn bw_tone_field(img: &Raster, params: &TraceParams) -> Option<Vec<f3
     if let Some(relief) = surface_relief_tone_field(px, w, h) {
         return Some(relief);
     }
-    if let Some(chromatic) = chromatic_tone_field(px) {
+    if let Some(shaded_blocks) = super::bw_adaptive::shaded_scan_with_blocks(px, w, h) {
+        return Some(shaded_blocks);
+    }
+    if !super::bw_adaptive::has_enclosed_chromatic_fills(px, w, h)
+        && let Some(chromatic) = chromatic_tone_field(px)
+    {
         return Some(chromatic);
     }
-    low_contrast_tone_field(px)
+    if let Some(low) = low_contrast_tone_field(px) {
+        return Some(low);
+    }
+    super::bw_adaptive::fallback_tone_field(px, w, h)
 }
 
 /// Bilinear interpolation of `grid` (`gx × gy`) at pixel center `(x, y)`.
