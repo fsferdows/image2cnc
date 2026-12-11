@@ -308,7 +308,10 @@ fn enclosed_chromatic_mask(px: &[[u8; 4]], w: usize, h: usize) -> Vec<bool> {
             continue;
         }
         let (dark_bdry, light_bdry) = measure_chromatic_region(start, px, &cand, &mut seen, w, h, &mut comp);
-        if comp.len() >= 16 && dark_bdry >= 4 && dark_bdry > light_bdry.saturating_mul(2) {
+        let enclosed = dark_bdry >= 4 && dark_bdry > light_bdry.saturating_mul(2);
+        let attached_to_ink = dark_bdry >= 6;
+        let _ = light_bdry;
+        if comp.len() >= 16 && (enclosed || attached_to_ink) {
             any = true;
             for &idx in &comp {
                 mask[idx] = true;

@@ -320,8 +320,8 @@ fn is_ring_spike(luma: &[i32], w: usize, x: usize, y: usize) -> bool {
     }
     let i = y * w + x;
     let c = luma[i];
-    // Protect crisp extreme dark tips (< 24) and bright white pinholes (> 231).
-    if !(24..=231).contains(&c) {
+    // Protect crisp extreme dark ink (< 20) and bright white pinholes (> 235).
+    if !(20..=235).contains(&c) {
         return false;
     }
     let at = |dx: isize, dy: isize| luma[(y as isize + dy) as usize * w + (x as isize + dx) as usize];
@@ -334,9 +334,26 @@ fn is_ring_spike(luma: &[i32], w: usize, x: usize, y: usize) -> bool {
         return false;
     }
     let (l, r, u, d) = (luma[i - 1], luma[i + 1], luma[i - w], luma[i + w]);
-    let rev_h = (c - l) * (r - c) <= -256 && (c - l).abs().min((c - r).abs()) <= 115 && (l - r).abs() <= 130;
-    let rev_v = (c - u) * (d - c) <= -256 && (c - u).abs().min((c - d).abs()) <= 115 && (u - d).abs() <= 130;
-    rev_h || rev_v
+    let rev_h = (c - l) * (r - c) <= -256 && (c - l).abs().min((c - r).abs()) <= 185 && (l - r).abs() <= 145;
+    let rev_v = (c - u) * (d - c) <= -256 && (c - u).abs().min((c - d).abs()) <= 185 && (u - d).abs() <= 145;
+    if rev_h || rev_v {
+        return true;
+    }
+    // Isolated 1-px lateral pimple or dent sticking out perpendicular to a 3-px uniform wall
+    // (common JPEG mosquito noise along dark/light contours). Never matches 90 deg corners or
+    // diagonal staircases.
+    let mid_pimple = (45..=210).contains(&c);
+    if !mid_pimple {
+        return false;
+    }
+    let (ul, ur, dl, dr) = (at(-1, -1), at(1, -1), at(-1, 1), at(1, 1));
+    let wall_pimple = |(w1, c0, w2): (i32, i32, i32), (b1, b2, b3): (i32, i32, i32)| {
+        (w1.max(w2).max(c0) <= 110 && b1.min(b2).min(b3) >= 145 && c < 145) || (w1.min(w2).min(c0) >= 145 && b1.max(b2).max(b3) <= 110 && c >= 115)
+    };
+    wall_pimple((dl, d, dr), (l, u, r))
+        || wall_pimple((ul, u, ur), (l, d, r))
+        || wall_pimple((ur, r, dr), (u, l, d))
+        || wall_pimple((ul, l, dl), (u, r, d))
 }
 
 fn detect_ringing(luma: &[i32], px: &[[u8; 4]], w: usize, h: usize) -> usize {
@@ -364,7 +381,7 @@ fn detect_ringing(luma: &[i32], px: &[[u8; 4]], w: usize, h: usize) -> usize {
             }
         }
     }
-    if ring_px >= 14 && ring_px * 100 >= edge_px.max(1) * 10 { if ring_px * 100 >= edge_px.max(1) * 20 { 2 } else { 1 } } else { 0 }
+    if ring_px >= 10 && ring_px * 100 >= edge_px.max(1) * 4 { if ring_px * 100 >= edge_px.max(1) * 12 { 2 } else { 1 } } else { 0 }
 }
 
 /// Suppresses high-frequency JPEG ringing and sawtooth edge spikes on compressed or resized

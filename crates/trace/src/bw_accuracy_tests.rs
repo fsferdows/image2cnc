@@ -370,3 +370,275 @@ fn fine_midtone_feather_streaks_inside_dark_head_do_not_vanish() {
     let holes: usize = res.paths.iter().map(|p| p.path.subpaths.len().saturating_sub(1)).sum();
     assert!(holes >= 3, "expected 3 fine feather highlight holes inside dark head, got {holes}");
 }
+
+mod shape_benchmark_tests {
+    use super::*;
+    use vectorcraft_geom::{AnchorKind, Point, Shape, kurbo::ParamCurve};
+
+    fn jpeg_roundtrip(raw: &Raster, quality: u8) -> Raster {
+        let rgb: Vec<u8> = raw.rgba.as_chunks::<4>().0.iter().flat_map(|c| [c[0], c[1], c[2]]).collect();
+        let img = craft_image_codecs::Image::from_raw(
+            raw.width,
+            raw.height,
+            craft_image_codecs::ChannelLayout::Rgb,
+            craft_image_codecs::SampleType::U8,
+            rgb,
+        )
+        .unwrap();
+        let opts = craft_image_codecs::EncodeOptions { jpeg_quality: quality, ..Default::default() };
+        let encoded = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).unwrap();
+        let decoded = craft_image_codecs::decode(&encoded).unwrap();
+        Raster { width: decoded.width(), height: decoded.height(), rgba: decoded.to_rgba8() }
+    }
+
+    fn path_metrics(res: &crate::TraceResult, w: u32, h: u32, gt_inside: impl Fn(f64, f64) -> bool) -> (f64, usize, usize, usize, usize) {
+        let bezs: Vec<_> = res
+            .paths
+            .iter()
+            .filter(|p| {
+                let luma = 0.2126 * f64::from(p.color[0]) + 0.7152 * f64::from(p.color[1]) + 0.0722 * f64::from(p.color[2]);
+                luma < 200.0
+            })
+            .map(|p| p.path.to_bezpath())
+            .collect();
+        let (mut inter, mut uni) = (0usize, 0usize);
+        for y in 0..h {
+            for x in 0..w {
+                let pt = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let pred = bezs.iter().any(|bz| bz.winding(pt) != 0);
+                let gt = gt_inside(pt.x, pt.y);
+                if pred && gt {
+                    inter += 1;
+                }
+                if pred || gt {
+                    uni += 1;
+                }
+            }
+        }
+        let iou = if uni == 0 { 1.0 } else { inter as f64 / uni as f64 };
+        let anchors: usize = res.paths.iter().map(|p| p.path.anchor_count()).sum();
+        let corners: usize =
+            res.paths.iter().flat_map(|p| p.path.subpaths.iter()).flat_map(|sp| sp.anchors.iter()).filter(|a| a.kind == AnchorKind::Corner).count();
+        let lines: usize =
+            res.paths.iter().flat_map(|p| p.path.subpaths.iter()).map(|sp| (0..sp.segment_count()).filter(|&i| sp.segment_is_line(i)).count()).sum();
+        let paths = res.paths.len();
+        (iou, paths, anchors, corners, lines)
+    }
+
+    fn max_boundary_err(res: &crate::TraceResult, sdf: impl Fn(f64, f64) -> f64) -> (f64, f64) {
+        let mut max_err = 0.0f64;
+        let mut sum_err = 0.0f64;
+        let mut count = 0usize;
+        for tp in &res.paths {
+            let bz = tp.path.to_bezpath();
+            for seg in bz.segments() {
+                let n = 16;
+                for i in 0..=n {
+                    let pt = seg.eval(f64::from(i) / f64::from(n));
+                    let err = sdf(pt.x, pt.y).abs();
+                    max_err = max_err.max(err);
+                    sum_err += err;
+                    count += 1;
+                }
+            }
+        }
+        (max_err, if count == 0 { 0.0 } else { sum_err / count as f64 })
+    }
+
+    #[test]
+    fn aa_and_jpeg_crescent_keep_high_iou_low_deviation_and_two_true_corners() {
+        let (w, h) = (220u32, 220u32);
+        let crescent_sdf = |x: f64, y: f64| -> f64 {
+            let outer = (x - 110.0).hypot(y - 110.0) - 75.0;
+            let cutout = 56.0 - (x - 138.0).hypot(y - 98.0);
+            outer.max(cutout)
+        };
+        let aa_crescent = Raster::from_fn(w, h, |x, y| {
+            let d = crescent_sdf(f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            let v = (255.0 * (1.0 - cov) + 15.0 * cov).round() as u8;
+            [v, v, v, 255]
+        });
+        let jpg_crescent = jpeg_roundtrip(&aa_crescent, 50);
+
+        for (label, img) in [("AA crescent", &aa_crescent), ("JPEG Q50 crescent", &jpg_crescent)] {
+            for p_name in ["Default", "Black and White Logo"] {
+                let res = trace(img, &TraceParams { ignore_white: true, ..preset(p_name).unwrap() });
+                let (iou, paths, anchors, corners, _) = path_metrics(&res, w, h, |x, y| crescent_sdf(x, y) <= 0.0);
+                let (max_e, mean_e) = max_boundary_err(&res, crescent_sdf);
+                assert_eq!(paths, 1, "{label} [{p_name}] split into {paths} paths");
+                assert!(iou >= 0.990, "{label} [{p_name}] low IoU {iou:.4}");
+                assert!(max_e <= 0.45 && mean_e <= 0.14, "{label} [{p_name}] boundary error max={max_e:.3} mean={mean_e:.3}");
+                assert_eq!(corners, 2, "{label} [{p_name}] expected 2 true corners, got {corners}");
+                assert!(anchors <= 10, "{label} [{p_name}] excessive anchors {anchors}");
+            }
+        }
+    }
+
+    #[test]
+    fn eagle_silhouettes_stay_clean_without_hairy_corner_explosion() {
+        let (w, h) = (225u32, 225u32);
+        let eagle_feather_inside = |x: f64, y: f64| -> bool {
+            let cx = x - 110.0;
+            let cy = y - 115.0;
+            let body = (cx / 58.0).powi(2) + (cy / 68.0).powi(2) <= 1.0;
+            let mut in_plume = false;
+            for k in 0..5 {
+                let a = -2.75 + f64::from(k) * 0.42;
+                let (ca, sa) = (a.cos(), a.sin());
+                let lx = cx * ca + cy * sa;
+                let ly = -cx * sa + cy * ca;
+                if lx > 20.0 && lx < 98.0 {
+                    let t = (lx - 20.0) / 78.0;
+                    let bend = 16.0 * t * t;
+                    let half_w = 13.0 * (1.0 - t).powf(0.7);
+                    if (ly - bend).abs() <= half_w {
+                        in_plume = true;
+                    }
+                }
+            }
+            let beak = (152.0..=194.0).contains(&x) && {
+                let bt = (x - 152.0) / 42.0;
+                let top = 96.0 + 26.0 * bt * bt;
+                let bot = 122.0 + 18.0 * bt * bt - 10.0 * (bt - 0.85).max(0.0);
+                y >= top && y <= bot
+            };
+            let eye_slit = ((x - 134.0) / 10.0).powi(2) + ((y - 96.0) / 4.5).powi(2) <= 1.0;
+            let slit1 = (y - 122.0 - 0.45 * (x - 85.0)).abs() < 2.8 && (85.0..140.0).contains(&x);
+            let slit2 = (y - 144.0 - 0.35 * (x - 90.0)).abs() < 2.8 && (90.0..145.0).contains(&x);
+            (body || in_plume || beak) && !eye_slit && !slit1 && !slit2
+        };
+        let raw_eagle = Raster::from_fn(220, 220, |x, y| {
+            let mut cov = 0.0f64;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    if eagle_feather_inside(f64::from(x) + (f64::from(sx) + 0.5) / 4.0, f64::from(y) + (f64::from(sy) + 0.5) / 4.0) {
+                        cov += 1.0;
+                    }
+                }
+            }
+            cov /= 16.0;
+            let v = (255.0 * (1.0 - cov) + 12.0 * cov).round() as u8;
+            [v, v, v, 255]
+        });
+        let jpg_eagle = jpeg_roundtrip(&raw_eagle, 50);
+        for (label, img) in [("AA eagle", &raw_eagle), ("JPEG Q50 eagle", &jpg_eagle)] {
+            for p_name in ["Default", "Black and White Logo"] {
+                let res = trace(img, &TraceParams { ignore_white: true, ..preset(p_name).unwrap() });
+                let (iou, paths, anchors, corners, _) = path_metrics(&res, 220, 220, eagle_feather_inside);
+                assert_eq!(paths, 1, "{label} [{p_name}] expected 1 black compound path, got {paths}");
+                assert!(iou >= 0.990, "{label} [{p_name}] IoU={iou:.4}");
+                assert!(anchors <= 48 && corners <= 32, "{label} [{p_name}] hairy contour: anchors={anchors} corners={corners}");
+            }
+        }
+
+        // Low-contrast paper/ink texture + thin 2px feather slits compressed at JPEG Q32 must not
+        // falsely trigger surface relief inversion or hairy staircase corners.
+        let soft_eagle = Raster::from_fn(w, h, |x, y| {
+            let mut cov = 0.0f64;
+            for sy in -1..=1 {
+                for sx in -1..=1 {
+                    let fx = f64::from(x) + 0.5 + f64::from(sx) * 0.45;
+                    let fy = f64::from(y) + 0.5 + f64::from(sy) * 0.45;
+                    let cx = fx - 112.0;
+                    let cy = fy - 115.0;
+                    let body = (cx / 56.0).powi(2) + (cy / 64.0).powi(2) <= 1.0;
+                    let mut plume = false;
+                    for k in 0..6 {
+                        let a = -2.85 + f64::from(k) * 0.36;
+                        let (ca, sa) = (a.cos(), a.sin());
+                        let lx = cx * ca + cy * sa;
+                        let ly = -cx * sa + cy * ca;
+                        if lx > 18.0 && lx < 98.0 {
+                            let t = (lx - 18.0) / 80.0;
+                            let bend = 18.0 * t * t;
+                            let half_w = 11.0 * (1.0 - t).powf(0.75);
+                            if (ly - bend).abs() <= half_w {
+                                plume = true;
+                            }
+                        }
+                    }
+                    let thin_slit1 = (fy - 118.0 - 0.42 * (fx - 82.0)).abs() < 1.1 && (80.0..145.0).contains(&fx);
+                    let thin_slit2 = (fy - 138.0 - 0.38 * (fx - 86.0)).abs() < 1.1 && (84.0..148.0).contains(&fx);
+                    let thin_slit3 = (fy - 98.0 - 0.28 * (fx - 92.0)).abs() < 1.0 && (92.0..135.0).contains(&fx);
+                    if (body || plume) && !(thin_slit1 || thin_slit2 || thin_slit3) {
+                        cov += 1.0;
+                    }
+                }
+            }
+            cov /= 9.0;
+            let ink = 22.0 + 18.0 * ((f64::from(x) * 0.31).sin() * (f64::from(y) * 0.27).cos()).abs();
+            let paper = 252.0 - 4.0 * ((f64::from(x) * 0.17).cos()).abs();
+            let v = (paper * (1.0 - cov) + ink * cov).round() as u8;
+            [v, v, v, 255]
+        });
+        let jpg_soft_eagle = jpeg_roundtrip(&soft_eagle, 32);
+        for (lbl, img) in [("Soft eagle PNG", &soft_eagle), ("JPEG Q32 soft eagle", &jpg_soft_eagle)] {
+            for p_name in ["Default", "Black and White Logo"] {
+                let res = trace(img, &preset(p_name).unwrap());
+                let total_anchors: usize = res.paths.iter().map(|p| p.path.anchor_count()).sum();
+                let total_subpaths: usize = res.paths.iter().map(|p| p.path.subpaths.len()).sum();
+                let corners: usize = res
+                    .paths
+                    .iter()
+                    .flat_map(|p| p.path.subpaths.iter())
+                    .flat_map(|sp| sp.anchors.iter())
+                    .filter(|a| a.kind == AnchorKind::Corner)
+                    .count();
+                assert!(res.paths.len() <= 6, "{lbl} [{p_name}] fragmented into {} paths", res.paths.len());
+                assert!(total_subpaths <= 12, "{lbl} [{p_name}] fragmented into {total_subpaths} subpaths");
+                assert!(total_anchors <= 160 && corners <= 65, "{lbl} [{p_name}] noisy/hairy anchors={total_anchors} corners={corners}");
+            }
+        }
+    }
+
+    #[test]
+    fn open_chromatic_beak_dense_hatched_and_color_jpeg_halo_cleanliness() {
+        // Open-to-white bright gold beak abutting black ink must stay separate from dark ink.
+        let open_beak = Raster::from_fn(200, 200, |x, y| {
+            let (fx, fy) = (f64::from(x), f64::from(y));
+            if (fx - 85.0).hypot(fy - 100.0) < 55.0 {
+                return [18, 18, 20, 255];
+            }
+            if (120.0..=185.0).contains(&fx) && (fy - 100.0).abs() < 26.0 * (1.0 - (fx - 120.0) / 70.0) {
+                return [238, 182, 42, 255];
+            }
+            WHITE
+        });
+        let open_beak_res = trace(&open_beak, &TraceParams { ignore_white: true, ..preset("Default").unwrap() });
+        let (_, beak_dark_area) = dark_paths_and_area(&open_beak_res);
+        assert!(beak_dark_area < 9_800.0, "open bright gold beak fused into dark silhouette: area={beak_dark_area:.0}");
+
+        // Dense hatched charcoal/black graphic on white must not falsely trigger surface relief inversion.
+        let hatched = Raster::from_fn(220, 220, |x, y| {
+            let (fx, fy) = (f64::from(x), f64::from(y));
+            if (fx - 110.0).hypot(fy - 110.0) > 85.0 {
+                return WHITE;
+            }
+            let stripe = ((x + y) / 6) % 2 == 0;
+            if stripe { [20, 18, 18, 255] } else { [55, 50, 48, 255] }
+        });
+        let hatched_res = trace(&hatched, &TraceParams { ignore_white: true, ..preset("Default").unwrap() });
+        let (_, hatched_area) = dark_paths_and_area(&hatched_res);
+        assert!(hatched_area >= 20_000.0, "dense dark graphic falsely inverted as relief: area={hatched_area:.0}");
+
+        // JPEG-compressed 3-color illustration in Auto Color must not emit chroma-bleed fringe halo colors.
+        let color_logo = jpeg_roundtrip(
+            &Raster::from_fn(200, 200, |x, y| {
+                let (fx, fy) = (f64::from(x), f64::from(y));
+                let r = (fx - 100.0).hypot(fy - 100.0);
+                if r < 42.0 {
+                    [225, 160, 32, 255]
+                } else if r < 75.0 {
+                    [22, 24, 28, 255]
+                } else {
+                    WHITE
+                }
+            }),
+            55,
+        );
+        let color_res = trace(&color_logo, &preset("Auto Color").unwrap());
+        assert_eq!(color_res.palette.len(), 3, "unexpected fringe palette colors: {:?}", color_res.palette);
+        assert!(color_res.paths.len() <= 5, "JPEG ring fragmented into {} paths", color_res.paths.len());
+    }
+}

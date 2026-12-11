@@ -513,7 +513,8 @@ fn find_relief_interior(sm: &[f64], px: &[[u8; 4]], is_wall: &[bool], wall_cutof
     let p95 = percentile_from_hist(&slab_hist, slab_total, 95, 100);
     let min_bin_count = (slab_total / 500).max(2);
     let populated_bins = slab_hist.iter().filter(|&&c| c >= min_bin_count).count();
-    (p95 - p5 >= 14.0 && p90 >= 26.0 && populated_bins >= 8).then_some((slab_interior, slab_total))
+    let span_ok = p95 - p5 >= if wall_cutoff < 256.0 && p90 < 72.0 { 22.0 } else { 16.0 };
+    (p90 >= 58.0 && p95 >= 64.0 && span_ok && populated_bins >= 8).then_some((slab_interior, slab_total))
 }
 
 fn estimate_relief_surface(sm: &[f64], px: &[[u8; 4]], is_wall: &[bool], w: usize, h: usize) -> Vec<f64> {
@@ -598,7 +599,7 @@ fn is_symmetric_valley(sm: &[f64], w: usize, h: usize, x: usize, y: usize) -> bo
     axes.into_iter().any(|((dx, dy), dist)| {
         let a = sm[(y as isize - dy * dist) as usize * w + (x as isize - dx * dist) as usize];
         let b = sm[(y as isize + dy * dist) as usize * w + (x as isize + dx * dist) as usize];
-        a.min(b) - c >= 7.0
+        a.min(b) - c >= 8.5
     })
 }
 
@@ -625,7 +626,7 @@ fn relief_groove_cutoffs(ctx: &ReliefCtx<'_>, slab_interior: &[bool], slab_total
                 residual_total += 1;
             }
             let drop = (ctx.surf[i] - ctx.sm[i]).max(0.0);
-            let is_valley = drop >= 7.0 && is_symmetric_valley(ctx.sm, ctx.w, ctx.h, x, y);
+            let is_valley = drop >= 8.5 && is_symmetric_valley(ctx.sm, ctx.w, ctx.h, x, y);
             if is_valley {
                 valley_hits += 1;
             }

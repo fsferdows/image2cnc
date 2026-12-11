@@ -226,6 +226,11 @@ pub(crate) fn quantize_keeping_bw(img: &Raster, params: &TraceParams) -> (Quanti
             };
             let wide = settles_wide(params) || (params.palette == Palette::Automatic && !continuous_tone(img) && q.palette.len() <= 16);
             let q = if wide { settled_wide(q, img, &own, false) } else { settled(q, img, &own) };
+            let q = if params.palette == Palette::Automatic && !continuous_tone(img) && q.palette.len() <= 16 {
+                settle_border_fringes(q, img)
+            } else {
+                q
+            };
             rare.retain(|c| q.palette.contains(c));
             (q, rare, None)
         }
@@ -457,6 +462,108 @@ fn merge_mixed(q: Quantized, w: usize, h: usize, keep: &[[u8; 3]], alike: Alike)
     }
     let labels = q.labels.iter().map(|&l| into.get(l as usize).map_or(l, |&t| t as u16)).collect();
     compact(labels, color.iter().map(|c| [c[0].round() as u8, c[1].round() as u8, c[2].round() as u8]).collect())
+}
+
+/// Collapses 1–2 px compressed-edge chroma-bleed fringe colors in Automatic flat-art palettes:
+/// a label with no solid interior (`inner < RARE_ISLAND`) that borders a pair of much larger
+/// palette colors `(a, b)` on opposite sides of the fringe and lies along the RGB segment `a..b`
+/// (allowing modest YCbCr chroma drift) is reassigned per pixel to its nearer endpoint `a` or `b`.
+fn settle_border_fringes(mut q: Quantized, img: &Raster) -> Quantized {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let k = q.palette.len();
+    if k < 3 || q.labels.len() != w * h || img.rgba.len() != w * h * 4 || w < 3 || h < 3 {
+        return q;
+    }
+    let mut count = vec![0usize; k];
+    let mut inner = vec![0usize; k];
+    let mut touch = vec![0usize; k * k];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let l = q.labels[i] as usize;
+            if l >= k {
+                continue;
+            }
+            count[l] += 1;
+            let same_4 = x > 0
+                && x + 1 < w
+                && y > 0
+                && y + 1 < h
+                && q.labels[i - 1] as usize == l
+                && q.labels[i + 1] as usize == l
+                && q.labels[i - w] as usize == l
+                && q.labels[i + w] as usize == l;
+            if same_4 {
+                inner[l] += 1;
+            }
+            if x + 1 < w {
+                let r = q.labels[i + 1] as usize;
+                if r < k && r != l {
+                    touch[l * k + r] += 1;
+                    touch[r * k + l] += 1;
+                }
+            }
+            if y + 1 < h {
+                let d = q.labels[i + w] as usize;
+                if d < k && d != l {
+                    touch[l * k + d] += 1;
+                    touch[d * k + l] += 1;
+                }
+            }
+        }
+    }
+    let color: Vec<[f64; 3]> = q.palette.iter().map(|c| c.map(f64::from)).collect();
+    let mut replace: Vec<Option<(usize, usize)>> = vec![None; k];
+    for c in 0..k {
+        let tot_touch: usize = (0..k).filter(|&j| j != c).map(|j| touch[c * k + j]).sum();
+        if count[c] == 0 || inner[c] >= 24 || inner[c] * 6 >= count[c] || tot_touch == 0 {
+            continue;
+        }
+        let mut best: Option<(f64, usize, usize)> = None;
+        for a in 0..k {
+            if a == c || count[a] <= count[c] * 2 || touch[c * k + a] * 5 < tot_touch {
+                continue;
+            }
+            for b in a + 1..k {
+                if b == c || count[b] <= count[c] * 2 || touch[c * k + b] * 5 < tot_touch {
+                    continue;
+                }
+                let d = [0, 1, 2].map(|m| color[b][m] - color[a][m]);
+                let len2: f64 = d.iter().map(|v| v * v).sum();
+                if len2 <= 400.0 {
+                    continue;
+                }
+                let t = (0..3).map(|m| (color[c][m] - color[a][m]) * d[m]).sum::<f64>() / len2;
+                let off2: f64 = (0..3).map(|m| (color[c][m] - color[a][m] - t * d[m]).powi(2)).sum();
+                if (0.01..=0.99).contains(&t) && off2 < (0.035 * len2).max(16.0) {
+                    let score = off2 / len2;
+                    if best.is_none_or(|prev| score < prev.0) {
+                        best = Some((score, a, b));
+                    }
+                }
+            }
+        }
+        if let Some((_, a, b)) = best {
+            replace[c] = Some((a, b));
+        }
+    }
+    if replace.iter().all(Option::is_none) {
+        return q;
+    }
+    let px = img.rgba.as_chunks::<4>().0;
+    let dist2 = |x: [f64; 3], y: [f64; 3]| (0..3).map(|m| (x[m] - y[m]).powi(2)).sum::<f64>();
+    let mut any = false;
+    for (i, l) in q.labels.iter_mut().enumerate() {
+        let ci = *l as usize;
+        if let Some(Some((a, b))) = replace.get(ci) {
+            let ca = color[*a];
+            let cb = color[*b];
+            let p = [f64::from(px[i][0]), f64::from(px[i][1]), f64::from(px[i][2])];
+            *l = if dist2(p, ca) <= dist2(p, cb) { *a } else { *b } as u16;
+            any = true;
+        }
+    }
+    if any { compact(q.labels, q.palette) } else { q }
 }
 
 #[cfg(test)]

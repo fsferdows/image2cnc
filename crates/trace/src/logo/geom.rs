@@ -195,10 +195,23 @@ pub(crate) fn find_corners(p: &[Point], w: usize, thr: f64) -> Vec<usize> {
     }
     let ang = turning(p, w);
     let at = |i: usize| ang.get(i % n).copied().unwrap_or(0.0);
+    let d1 = (w * 2 / 3).max(2);
+    let d2 = (w * 2).min(n / 6);
+    let flank_ok = |i: usize| -> bool {
+        if n < 24 || w < 2 || d2 < d1 + 2 {
+            return true;
+        }
+        let lin = p[(i + n - d1) % n] - p[(i + n - d2) % n];
+        let lout = p[(i + d2) % n] - p[(i + d1) % n];
+        if lin.hypot2() <= 1e-12 || lout.hypot2() <= 1e-12 {
+            return true;
+        }
+        lin.cross(lout).atan2(lin.dot(lout)).abs().to_degrees() >= thr * 0.55
+    };
     let mut idx: Vec<usize> = Vec::new();
     for i in 0..n {
         let a = at(i);
-        if a >= thr && a >= at(i + n - 1) && a > at(i + 1) && idx.last().is_none_or(|&l| i - l > w) {
+        if a >= thr && a >= at(i + n - 1) && a > at(i + 1) && flank_ok(i) && idx.last().is_none_or(|&l| i - l > w) {
             idx.push(i);
         }
     }

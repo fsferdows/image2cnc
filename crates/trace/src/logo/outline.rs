@@ -178,10 +178,27 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
         let (v1, v2) = (c - a, b - c);
         v1.cross(v2).atan2(v1.dot(v2)).abs().to_degrees()
     };
+    let d1 = (w * 2 / 3).max(2);
+    let d2 = w * 2;
+    let flank_ok = |i: usize| -> bool {
+        if w < 2 || d2 < d1 + 2 {
+            return true;
+        }
+        let (Some(&p_in0), Some(&p_in1), Some(&p_out0), Some(&p_out1)) =
+            (i.checked_sub(d2).and_then(|j| s0.get(j)), i.checked_sub(d1).and_then(|j| s0.get(j)), s0.get(i + d1), s0.get(i + d2))
+        else {
+            return true;
+        };
+        let (lin, lout) = (p_in1 - p_in0, p_out1 - p_out0);
+        if lin.hypot2() <= 1e-12 || lout.hypot2() <= 1e-12 {
+            return true;
+        }
+        lin.cross(lout).atan2(lin.dot(lout)).abs().to_degrees() >= st.corner_deg * 0.55
+    };
     let mut cuts = vec![0];
     for i in w..n.saturating_sub(w) {
         let here = angle(i);
-        if here >= st.corner_deg && here >= angle(i - 1) && here > angle(i + 1) && cuts.last().is_none_or(|&l| i - l > w) {
+        if here >= st.corner_deg && here >= angle(i - 1) && here > angle(i + 1) && flank_ok(i) && cuts.last().is_none_or(|&l| i - l > w) {
             cuts.push(i);
         }
     }
@@ -221,12 +238,21 @@ fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> 
             forced = f;
         }
     }
+    let n = r.len();
     let w = ((st.corner_win / step).round() as usize).max(2);
-    let mut corners = find_corners(&s0, w, st.corner_deg);
+    let sc = smooth_closed(&r, (0.35 / step).max(1.2));
+    let mut corners = find_corners(&sc, w, st.corner_deg);
+    let suppress = ((1.5 / step).round() as usize).max(w).min(n / 4);
+    corners.retain(|&c| {
+        forced.iter().all(|&f| {
+            let d = c.abs_diff(f);
+            d.min(n - d) > suppress
+        })
+    });
+    let _ = &s0;
     corners.extend(forced);
     corners.sort_unstable();
     corners.dedup();
-    let n = r.len();
     if corners.is_empty() {
         let s = smooth_closed(&r, sg);
         if st.snap
@@ -279,8 +305,9 @@ pub(crate) fn fit_outline(p: &[Point], st: &Style, stats: &mut Stats) -> Option<
         .map_or_else(|| p.to_vec(), |(d, step)| if st.contour { smooth_closed(&d, st.sigma / step) } else { d });
     let checked = |st: &Style, local: &mut Stats| {
         styled_fit(p, st, local).filter(|s| sane(s)).filter(|s| {
+            let max_dev = if local.restored > 0 { st.max_dev.max(st.restore.map_or(1.4, |rp| rp.corner_dist)) } else { st.max_dev };
             let samples = sample_cubics(s, st.check_step);
-            all_within(&samples, &reference, st.max_dev) && all_within(&reference, &samples, st.max_dev)
+            all_within(&samples, &reference, max_dev) && all_within(&reference, &samples, st.max_dev)
         })
     };
     // A fit that strays is tried again without the clever parts before the plain fit, which
