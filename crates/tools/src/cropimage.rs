@@ -64,6 +64,7 @@ pub fn check_options(values: &serde_json::Map<String, Value>, max: Option<f64>) 
             },
             "reference" => (!v.as_u64().is_some_and(|n| n <= 8)).then(|| format!("`reference` must be a whole number from 0 to 8, not {v}")),
             "linked" => (!v.is_boolean()).then(|| format!("`linked` must be true or false, not {v}")),
+            "perspective" => (!v.is_boolean()).then(|| format!("`perspective` must be true or false, not {v}")),
             _ => None,
         };
         if let Some(e) = error {
@@ -166,12 +167,20 @@ enum Drag {
     Handle(Handle, Rect),
     /// The box itself, from where it was pressed.
     Move(Point, Rect),
+    /// One of the 4 perspective corners `[TL, TR, BR, BL]` with its quad at press time.
+    Corner(usize, [Point; 4]),
+    /// Moving the entire 4-corner perspective quad inside the image.
+    MoveQuad(Point, [Point; 4]),
 }
 
 pub struct CropImageTool {
     /// The box, for the image it was made for (None: set from outside, for the selected image);
     /// None until it's dragged or set.
     rect: Option<(Option<NodeId>, Rect)>,
+    /// Whether 4-corner perspective crop/rectification is active.
+    perspective: bool,
+    /// Four quad corners `[TL, TR, BR, BL]` in document coordinates when in `perspective` mode.
+    corners: Option<(Option<NodeId>, [Point; 4])>,
     drag: Option<Drag>,
     /// Where the pointer last was on the canvas (measurement label during a drag).
     last: Point,
@@ -185,8 +194,50 @@ pub struct CropImageTool {
 
 impl Default for CropImageTool {
     fn default() -> Self {
-        Self { rect: None, drag: None, last: Point::ZERO, ppi: None, reference: CENTER, linked: false }
+        Self { rect: None, perspective: false, corners: None, drag: None, last: Point::ZERO, ppi: None, reference: CENTER, linked: false }
     }
+}
+
+fn default_quad(r: Rect) -> [Point; 4] {
+    [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)]
+}
+
+fn clamp_quad_pt(p: Point, image: Rect) -> Point {
+    Point::new(p.x.clamp(image.x0, image.x1), p.y.clamp(image.y0, image.y1))
+}
+
+fn hit_corner(q: &[Point; 4], p: Point, tol: f64) -> Option<usize> {
+    q.iter().enumerate().min_by(|(_, a), (_, b)| a.distance(p).total_cmp(&b.distance(p))).filter(|(_, pt)| pt.distance(p) <= tol).map(|(i, _)| i)
+}
+
+fn point_in_quad(q: &[Point; 4], p: Point) -> bool {
+    let mut pos = 0u8;
+    let mut neg = 0u8;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        if cross > 1e-9 {
+            pos += 1;
+        } else if cross < -1e-9 {
+            neg += 1;
+        }
+    }
+    pos == 0 || neg == 0
+}
+
+fn parse_corners(value: &Value) -> Option<[Point; 4]> {
+    let arr = value.as_array().filter(|a| a.len() == 4)?;
+    let mut pts = [Point::ZERO; 4];
+    for (i, item) in arr.iter().enumerate() {
+        let pair = item.as_array().filter(|p| p.len() == 2)?;
+        let (x, y) = (pair[0].as_f64()?, pair[1].as_f64()?);
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        pts[i] = Point::new(x, y);
+    }
+    Some(pts)
 }
 
 impl CropImageTool {
@@ -197,10 +248,35 @@ impl CropImageTool {
         crop_box(cx.doc, cx.selection, set)
     }
 
-    /// Crop to the box at the chosen resolution and go back to the Selection tool (only back when
-    /// the box covers the image and the resolution is the image's own). The box and the resolution
-    /// are forgotten when the tool is left, so a crop that fails keeps them for another try.
+    fn quad_for(&self, cx: &ToolContext) -> Option<(NodeId, Rect, [Point; 4])> {
+        let (id, image, r) = self.current(cx)?;
+        let quad = self
+            .corners
+            .filter(|(of, _)| of.is_none_or(|of| of == id))
+            .map(|(_, q)| q.map(|p| clamp_quad_pt(p, image)))
+            .unwrap_or_else(|| default_quad(r));
+        Some((id, image, quad))
+    }
+
+    /// Crop to the box (or rectify 4-corner perspective quad) and go back to the Selection tool.
     fn apply(&mut self, cx: &ToolContext) -> Vec<Action> {
+        if self.perspective {
+            let quad = self.quad_for(cx);
+            self.drag = None;
+            let mut out = vec![];
+            if let Some((_, image, q)) = quad
+                && q != default_quad(image)
+            {
+                let corners = json!([[q[0].x, q[0].y], [q[1].x, q[1].y], [q[2].x, q[2].y], [q[3].x, q[3].y]]);
+                let mut p = json!({ "corners": corners });
+                if let Some(ppi) = self.ppi {
+                    p["ppi"] = json!(ppi);
+                }
+                out.push(Action::Exec("object.perspectiveCrop".into(), p));
+            }
+            out.push(Action::SwitchTool("selection".into()));
+            return out;
+        }
         let current = self.current(cx);
         let ppi = self.ppi;
         self.drag = None;
@@ -234,9 +310,11 @@ impl CropImageTool {
         out
     }
 
-    /// Forget the box and the resolution; the reference point and the link stay as they were set.
+    /// Forget the box, perspective quad and the resolution; the reference point and link stay.
     fn reset(&mut self) {
         self.rect = None;
+        self.corners = None;
+        self.perspective = false;
         self.drag = None;
         self.last = Point::ZERO;
         self.ppi = None;
@@ -274,6 +352,44 @@ impl Tool for CropImageTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        if self.perspective {
+            let Some((id, image, q)) = self.quad_for(cx) else { return vec![] };
+            match ev.kind {
+                PointerKind::Down => {
+                    self.last = ev.pos;
+                    self.drag = match hit_corner(&q, ev.pos, cx.tol(7.0)) {
+                        Some(idx) => Some(Drag::Corner(idx, q)),
+                        None => point_in_quad(&q, ev.pos).then_some(Drag::MoveQuad(ev.pos, q)),
+                    };
+                }
+                PointerKind::Drag => {
+                    self.last = ev.pos;
+                    let next = match self.drag {
+                        Some(Drag::Corner(idx, mut from)) => {
+                            from[idx] = clamp_quad_pt(ev.pos, image);
+                            from
+                        }
+                        Some(Drag::MoveQuad(start, from)) => {
+                            let d = ev.pos - start;
+                            let mut dx = d.x;
+                            let mut dy = d.y;
+                            for pt in from {
+                                dx = dx.clamp(image.x0 - pt.x, image.x1 - pt.x);
+                                dy = dy.clamp(image.y0 - pt.y, image.y1 - pt.y);
+                            }
+                            from.map(|pt| pt + Vec2::new(dx, dy))
+                        }
+                        _ => return vec![],
+                    };
+                    self.corners = Some((Some(id), next));
+                }
+                PointerKind::Up => self.drag = None,
+                PointerKind::DoubleClick => return self.apply(cx),
+                PointerKind::Move => self.last = ev.pos,
+                PointerKind::TripleClick => {}
+            }
+            return vec![];
+        }
         let Some((id, image, r)) = self.current(cx) else { return vec![] };
         match ev.kind {
             PointerKind::Down => {
@@ -291,7 +407,7 @@ impl Tool for CropImageTool {
                         let d: Vec2 = ev.pos - start;
                         slid_within(from + d, image)
                     }
-                    None => return vec![],
+                    _ => return vec![],
                 };
                 self.rect = Some((Some(id), next));
             }
@@ -316,10 +432,18 @@ impl Tool for CropImageTool {
 
     /// A dropped press puts the box back as it was at the press; earlier changes to it stay.
     fn drop_press(&mut self, cx: &ToolContext) -> Vec<Action> {
-        if let Some(Drag::Handle(_, from) | Drag::Move(_, from)) = self.drag.take()
-            && let Some((id, _, _)) = self.current(cx)
-        {
-            self.rect = Some((Some(id), from));
+        match self.drag.take() {
+            Some(Drag::Handle(_, from) | Drag::Move(_, from)) => {
+                if let Some((id, _, _)) = self.current(cx) {
+                    self.rect = Some((Some(id), from));
+                }
+            }
+            Some(Drag::Corner(_, from) | Drag::MoveQuad(_, from)) => {
+                if let Some((id, _, _)) = self.current(cx) {
+                    self.corners = Some((Some(id), from));
+                }
+            }
+            None => {}
         }
         vec![]
     }
@@ -329,6 +453,14 @@ impl Tool for CropImageTool {
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
+        if self.perspective {
+            let Some((_, _, q)) = self.quad_for(cx) else { return vec![] };
+            let mut out: Vec<Overlay> = (0..4).map(|i| Overlay::Line { a: q[i], b: q[(i + 1) % 4], color: CYAN, dashed: false }).collect();
+            out.push(Overlay::Line { a: q[0], b: q[2], color: CYAN, dashed: true });
+            out.push(Overlay::Line { a: q[1], b: q[3], color: CYAN, dashed: true });
+            out.extend(q.iter().map(|&p| Overlay::Handle { p, color: CYAN }));
+            return out;
+        }
         let Some((_, image, r)) = self.current(cx) else { return vec![] };
         let shade = [0, 0, 0, 110];
         let quad = |x0: f64, y0: f64, x1: f64, y1: f64| [Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)];
@@ -358,6 +490,13 @@ impl Tool for CropImageTool {
     }
 
     fn cursor(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Cursor {
+        if self.perspective {
+            let Some((_, _, q)) = self.quad_for(cx) else { return Cursor::Arrow };
+            if hit_corner(&q, p, cx.tol(7.0)).is_some() {
+                return Cursor::Crosshair;
+            }
+            return if point_in_quad(&q, p) { Cursor::Move } else { Cursor::Arrow };
+        }
         let Some((_, _, r)) = self.current(cx) else { return Cursor::Arrow };
         match hit_handle(r, p, cx.tol(5.0)) {
             Some(Handle::Top | Handle::Bottom) => Cursor::ResizeV,
@@ -381,6 +520,12 @@ impl Tool for CropImageTool {
         if let Some(v) = self.ppi {
             o["ppi"] = json!(v);
         }
+        if self.perspective {
+            o["perspective"] = json!(true);
+            if let Some((_, q)) = self.corners {
+                o["corners"] = json!([[q[0].x, q[0].y], [q[1].x, q[1].y], [q[2].x, q[2].y], [q[3].x, q[3].y]]);
+            }
+        }
         o
     }
 
@@ -403,6 +548,17 @@ impl Tool for CropImageTool {
                 self.linked = value.as_bool().unwrap_or(false);
                 return;
             }
+            "perspective" => {
+                self.perspective = value.as_bool().unwrap_or(false);
+                if !self.perspective {
+                    self.corners = None;
+                }
+                return;
+            }
+            "corners" => {
+                self.corners = parse_corners(value).map(|pts| (None, pts));
+                return;
+            }
             "rect" => {}
             _ => return,
         }
@@ -423,8 +579,15 @@ impl Tool for CropImageTool {
     /// `reference` and `linked` take the values [`check_options`] takes (the selected image's
     /// limit on `ppi` is checked by `tool.setOption`, which knows the selection).
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
-        if matches!(key, "ppi" | "reference" | "linked") {
+        if matches!(key, "ppi" | "reference" | "linked" | "perspective") {
             return check_options(&serde_json::Map::from_iter([(key.to_string(), value.clone())]), None);
+        }
+        if key == "corners" {
+            return if value.is_null() || parse_corners(value).is_some() {
+                Ok(())
+            } else {
+                Err("`corners` must be [[x,y]; 4] finite points".into())
+            };
         }
         if key != "rect" {
             return Err(crate::option_check::unknown(key));
@@ -822,5 +985,23 @@ mod tests {
                 .any(|o| matches!(o, Overlay::Measure { p, text, .. } if *p == Point::new(120.0, 100.0) && text == &c.size_label(170.0, 90.0))),
             "drag: measure at the pointer"
         );
+    }
+
+    #[test]
+    fn perspective_crop_drags_corners_and_executes_perspective_crop() {
+        let (d, s) = doc_with_image((50.0, 60.0));
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let mut t = CropImageTool::default();
+        t.set_option("perspective", &json!(true));
+        // Drag top-left corner inward from (50, 60) -> (70, 80).
+        drag(&mut t, &cx, (50.0, 60.0), (70.0, 80.0));
+        assert_eq!(t.options()["perspective"], json!(true));
+        let acts = enter(&mut t, &cx);
+        let corners = acts.iter().find_map(|a| match a {
+            Action::Exec(c, v) if c == "object.perspectiveCrop" => v.get("corners").cloned(),
+            _ => None,
+        });
+        assert_eq!(corners, Some(json!([[70.0, 80.0], [250.0, 60.0], [250.0, 160.0], [50.0, 160.0]])));
     }
 }

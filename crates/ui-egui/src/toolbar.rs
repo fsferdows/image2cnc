@@ -589,6 +589,9 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.tool_id() == vectorcraft_tools::cropimage::ID {
         return crop_options(app, ui);
     }
+    if app.session.tool_id() == vectorcraft_tools::addons::image_erase::ID {
+        return image_erase_options(app, ui);
+    }
     if app.session.tool_id() == vectorcraft_tools::circle::ID {
         return circle_options(app, ui);
     }
@@ -701,6 +704,13 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.run("tool.setOption", json!({ "key": key, "value": value })).ok();
     }
     Divider::vertical().show(ui);
+    let persp = opts["perspective"].as_bool().unwrap_or(false);
+    if let Some(val) = Checkbox::new(Bind::given(persp)).label(tl!("Perspective (4-Corner)")).id_salt("cropPerspective").show(ui).value().copied()
+        && val != persp
+    {
+        app.run("tool.setOption", json!({ "key": "perspective", "value": val })).ok();
+    }
+    Divider::vertical().show(ui);
     for (label, key) in [(tl!("Apply"), ToolKey::Enter), (tl!("Cancel"), ToolKey::Escape)] {
         if Button::new(label).show(ui).clicked() {
             let view = app.view_info();
@@ -709,6 +719,27 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
     Divider::vertical().show(ui);
+}
+
+fn image_erase_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let opts = app.session.tool_options();
+    let size = opts["size"].as_f64().unwrap_or(vectorcraft_tools::addons::image_erase::SIZE);
+    let inpaint = opts["inpaint"].as_bool().unwrap_or(true);
+    Field::new(tl!("Brush Size")).show(ui, |ui, _| {
+        let field = NumberField::new(tl!("Brush Size"), Bind::given(Some(size))).range(2.0..=400.0).fixed_decimals(0);
+        if let Some(v) = field.show(ui).value().copied().flatten() {
+            app.run("tool.setOption", json!({ "key": "size", "value": v })).ok();
+        }
+    });
+    if let Some(v) = Checkbox::new(Bind::given(inpaint)).label(tl!("Inpaint Surface")).id_salt("eraseInpaint").show(ui).value().copied()
+        && v != inpaint
+    {
+        app.run("tool.setOption", json!({ "key": "inpaint", "value": v })).ok();
+    }
+    Divider::vertical().show(ui);
+    if Button::new(tl!("Done")).show(ui).clicked() {
+        let _ = app.try_select_tool("selection");
+    }
 }
 
 /// The axis-aligned bounds of a box's corners.

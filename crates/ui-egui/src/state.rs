@@ -1039,6 +1039,12 @@ pub struct UiState {
     /// Trace object again at once. Off, the changes wait in the panel until Trace applies them.
     #[serde(default = "yes")]
     pub image_trace_preview: bool,
+    /// Automatically expand trace results into editable vector layers when clicking Trace.
+    #[serde(default)]
+    pub image_trace_auto_expand: bool,
+    /// The Image Trace panel's CNC & CAD Optimization section is open.
+    #[serde(default = "yes")]
+    pub image_trace_cnc_open: bool,
     /// The Glyphs panel's category, zoom and recent glyphs.
     #[serde(default)]
     pub glyphs_panel: craft::font_manager::glyphs::GlyphsPanelSettings,
@@ -1601,6 +1607,8 @@ impl Default for UiState {
             symbols_view: Default::default(),
             image_trace_advanced: true,
             image_trace_preview: true,
+            image_trace_auto_expand: false,
+            image_trace_cnc_open: true,
             glyphs_panel: Default::default(),
             glyphs_font: None,
             glyphs_marked: None,

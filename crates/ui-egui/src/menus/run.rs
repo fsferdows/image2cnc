@@ -801,6 +801,15 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "ui.recolorDialog" => crate::dialogs::recolor::open(app, p),
         "ui.cropImage" if !selected_image(app, |_| true) => Err("select an image".into()),
         "ui.cropImage" => app.try_select_tool(vectorcraft_tools::cropimage::ID).map(|()| json!({"tool": app.session.tool_id()})),
+        "ui.perspectiveCrop" if !selected_image(app, |_| true) => Err("select an image".into()),
+        "ui.perspectiveCrop" => app
+            .try_select_tool(vectorcraft_tools::cropimage::ID)
+            .and_then(|()| app.run("tool.setOption", json!({ "key": "perspective", "value": true })))
+            .map(|_| json!({"tool": app.session.tool_id(), "perspective": true})),
+        "ui.imageEraseBrush" if !selected_image(app, |_| true) => Err("select an image".into()),
+        "ui.imageEraseBrush" => app.try_select_tool(vectorcraft_tools::addons::image_erase::ID).map(|()| json!({"tool": app.session.tool_id()})),
+        "ui.imageTrace.expandCnc" => app.run("imageTrace.expand", json!({ "layers": true, "cncCleanup": true })),
+        "ui.cncAiLineart" => crate::panels::image_trace::run_cnc_ai_lineart(app),
         // Create Object Mosaic… has a dialog of its own, opened on the selected image.
         "ui.paramDialog" if s("command").as_deref() == Some(crate::dialogs::object_mosaic::COMMAND) => {
             crate::dialogs::object_mosaic::open(app, p.get("params").unwrap_or(&Value::Null))

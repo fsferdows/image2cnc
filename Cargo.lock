@@ -9182,6 +9182,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "flate2",
  "js-sys",
  "log",
  "serde_json",

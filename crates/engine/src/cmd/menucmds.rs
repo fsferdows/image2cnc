@@ -147,6 +147,15 @@ pub fn specs() -> Vec<CommandSpec> {
             crop_image
         ),
         cmd!(
+            "object.perspectiveCrop",
+            "Perspective Crop Image",
+            ["Object"],
+            None,
+            "{corners: [[x, y]; 4] (top-left, top-right, bottom-right, bottom-left in document points), ppi?: number (1 to 2400), id?: id} rectify a four-corner perspective region of the selected image into a flat orthogonal image via homography warp → {id, width, height}",
+            has_image,
+            perspective_crop
+        ),
+        cmd!(
             "object.maskImage",
             "Mask",
             [],
@@ -1517,6 +1526,126 @@ fn put_pixels(s: &mut Session, id: NodeId, png: Vec<u8>, w: u32, h: u32, xf: Aff
         Ok(())
     })?;
     Ok(())
+}
+
+fn parse_quad_corners(p: &Value, cmd: &str) -> Result<[Point; 4]> {
+    let arr = p.get("corners").and_then(Value::as_array).filter(|a| a.len() == 4).ok_or_else(|| bad(cmd, "corners must be [[x,y]; 4]"))?;
+    let mut pts = [Point::ZERO; 4];
+    for (i, item) in arr.iter().enumerate() {
+        let pair = item.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "each corner must be [x, y]"))?;
+        let x = pair[0].as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "corner x must be finite"))?;
+        let y = pair[1].as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "corner y must be finite"))?;
+        pts[i] = Point::new(x, y);
+    }
+    Ok(pts)
+}
+
+fn unit_square_to_quad(q: [Point; 4], cmd: &str) -> Result<Homography> {
+    let [p0, p1, p2, p3] = q;
+    let (dx1, dy1) = (p1.x - p2.x, p1.y - p2.y);
+    let (dx2, dy2) = (p3.x - p2.x, p3.y - p2.y);
+    let (dx3, dy3) = (p0.x - p1.x + p2.x - p3.x, p0.y - p1.y + p2.y - p3.y);
+    let det = dx1 * dy2 - dx2 * dy1;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return Err(bad(cmd, "perspective corners are degenerate"));
+    }
+    let g = (dx3 * dy2 - dx2 * dy3) / det;
+    let h = (dx1 * dy3 - dx3 * dy1) / det;
+    let a = p1.x - p0.x + g * p1.x;
+    let b = p3.x - p0.x + h * p3.x;
+    let d = p1.y - p0.y + g * p1.y;
+    let e = p3.y - p0.y + h * p3.y;
+    Homography::from_array([a, b, p0.x, d, e, p0.y, g, h, 1.0]).ok_or_else(|| bad(cmd, "perspective transform is not invertible"))
+}
+
+fn bilinear_rgba(src: &image::RgbaImage, sx: f64, sy: f64) -> [u8; 4] {
+    let (w, h) = (src.width() as i32, src.height() as i32);
+    if w == 0 || h == 0 || !sx.is_finite() || !sy.is_finite() {
+        return [255, 255, 255, 0];
+    }
+    if sx < -0.5 || sy < -0.5 || sx > f64::from(w) - 0.5 || sy > f64::from(h) - 0.5 {
+        return [255, 255, 255, 255];
+    }
+    let x0 = (sx.floor() as i32).clamp(0, w - 1);
+    let y0 = (sy.floor() as i32).clamp(0, h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = (sx - f64::from(x0)).clamp(0.0, 1.0);
+    let fy = (sy - f64::from(y0)).clamp(0.0, 1.0);
+    let p00 = src.get_pixel(x0 as u32, y0 as u32).0;
+    let p10 = src.get_pixel(x1 as u32, y0 as u32).0;
+    let p01 = src.get_pixel(x0 as u32, y1 as u32).0;
+    let p11 = src.get_pixel(x1 as u32, y1 as u32).0;
+    let mut out = [0u8; 4];
+    for c in 0..4 {
+        let top = f64::from(p00[c]) * (1.0 - fx) + f64::from(p10[c]) * fx;
+        let bot = f64::from(p01[c]) * (1.0 - fx) + f64::from(p11[c]) * fx;
+        out[c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+fn perspective_crop(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.perspectiveCrop";
+    let corners = parse_quad_corners(p, C)?;
+    let st = s.doc()?;
+    let id = match p.get("id").and_then(Value::as_u64).map(NodeId) {
+        Some(id) if matches!(st.doc.node(id).map(|n| &n.kind), Some(NodeKind::Image(_))) => id,
+        _ => st
+            .selection
+            .objects
+            .iter()
+            .copied()
+            .find(|id| matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Image(_))))
+            .ok_or_else(|| bad(C, "select an image"))?,
+    };
+    let node = st.doc.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let NodeKind::Image(im) = &node.kind else { return Err(bad(C, "select an image")) };
+    let blob = st.doc.images.get(&im.key).ok_or_else(|| bad(C, "the image's pixels are missing"))?;
+    if blob.is_cmyk() {
+        return Err(bad(C, "CMYK images cannot be perspective cropped"));
+    }
+    let src = decode_rgba(C, blob)?;
+    let top_pt = corners[0].distance(corners[1]);
+    let bot_pt = corners[3].distance(corners[2]);
+    let left_pt = corners[0].distance(corners[3]);
+    let right_pt = corners[1].distance(corners[2]);
+    let out_w_pt = 0.5 * (top_pt + bot_pt);
+    let out_h_pt = 0.5 * (left_pt + right_pt);
+    if !(out_w_pt.is_finite() && out_h_pt.is_finite() && out_w_pt >= 1.0 && out_h_pt >= 1.0) {
+        return Err(bad(C, "perspective region is too small"));
+    }
+    let ppi = p.get("ppi").and_then(Value::as_f64).filter(|v| v.is_finite() && (1.0..=2400.0).contains(v));
+    let px_per_pt = ppi.map_or_else(|| vectorcraft_tools::cropimage::image_ppi(im).0 / 72.0, |v| v / 72.0);
+    let rw = (out_w_pt * px_per_pt).round().clamp(16.0, 4096.0) as u32;
+    let rh = (out_h_pt * px_per_pt).round().clamp(16.0, 4096.0) as u32;
+    check_crop_size(f64::from(rw), f64::from(rh))?;
+
+    let hom = unit_square_to_quad(corners, C)?;
+    if im.xf.determinant().abs() < 1e-12 {
+        return Err(bad(C, "image transform is singular"));
+    }
+    let inv_xf = im.xf.inverse();
+    let mut dst = image::RgbaImage::new(rw, rh);
+    for y in 0..rh {
+        let v = (f64::from(y) + 0.5) / f64::from(rh);
+        for x in 0..rw {
+            let u = (f64::from(x) + 0.5) / f64::from(rw);
+            let px = hom.apply(Point::new(u, v)).map_or([255, 255, 255, 255], |doc_p| {
+                let ip = inv_xf * doc_p;
+                bilinear_rgba(&src, ip.x, ip.y)
+            });
+            dst.put_pixel(x, y, image::Rgba(px));
+        }
+    }
+    let png = encode_png(&dst)?;
+    let origin = Point::new(
+        corners.iter().map(|c| c.x).fold(f64::INFINITY, f64::min),
+        corners.iter().map(|c| c.y).fold(f64::INFINITY, f64::min),
+    );
+    let out_xf = Affine::translate((origin.x, origin.y)) * Affine::scale_non_uniform(out_w_pt / f64::from(rw), out_h_pt / f64::from(rh));
+    put_pixels(s, id, png, rw, rh, out_xf)?;
+    Ok(json!({ "id": id.0, "width": rw, "height": rh }))
 }
 
 /// The Control bar's Mask for an image: a clip group of the image and a clipping path on its

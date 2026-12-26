@@ -373,15 +373,33 @@ impl Layers<'_> {
     pub(crate) fn layer(&self, r: usize, ci: usize) -> Option<Vec<TracedPath>> {
         let params = self.params;
         let color = *self.q.palette.get(ci)?;
+        let cnc_centerline = params.cnc_mode == crate::params::CncMode::Centerline;
+        let want_strokes = (params.strokes || cnc_centerline) && params.cnc_mode != crate::params::CncMode::ClosedProfile;
         // Create Strokes: this colour's lines, left out of its areas.
-        let (thin, lines) = if params.strokes {
+        let (thin, lines) = if want_strokes {
             // The ink the lines are read against: the layer's colour; Black and White's own black.
             let ink = if params.mode == Mode::BlackAndWhite { [self.bw_tones[usize::from(ci == 1)]; 3] } else { color.map(f64::from) };
-            centerline::lines(self.traced, u16::try_from(ci).unwrap_or(TRANSPARENT), self.w, self.h, params.stroke_width, self.img, ink, &self.style)
+            let eff_width = if cnc_centerline { params.stroke_width.max(120.0) } else { params.stroke_width };
+            centerline::lines_with_options(
+                self.traced,
+                u16::try_from(ci).unwrap_or(TRANSPARENT),
+                self.w,
+                self.h,
+                eff_width,
+                self.img,
+                ink,
+                &self.style,
+                cnc_centerline,
+            )
         } else {
             (vec![], vec![])
         };
-        let comps = self.contours(r, ci, &thin, None, &[])?;
+        // Pure CNC centerline mode emits single centerlines only (never falling back to double-walled outlines).
+        let comps = if cnc_centerline && !params.fills {
+            vec![]
+        } else {
+            self.contours(r, ci, &thin, None, &[])?
+        };
         self.fit_layer(ci, &comps, lines)
     }
 

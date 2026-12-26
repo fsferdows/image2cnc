@@ -23,6 +23,8 @@
 #[cfg(target_arch = "wasm32")]
 mod api;
 #[cfg(target_arch = "wasm32")]
+mod cnc_ai;
+#[cfg(target_arch = "wasm32")]
 mod fonts;
 #[cfg(any(target_arch = "wasm32", test))]
 mod keys;
@@ -32,6 +34,8 @@ mod locks;
 mod pencil;
 #[cfg(target_arch = "wasm32")]
 mod plugin_workers;
+#[cfg(any(target_arch = "wasm32", test))]
+mod recovery_db;
 #[cfg(any(target_arch = "wasm32", test))]
 mod saved_files;
 #[cfg(target_arch = "wasm32")]

@@ -47,12 +47,15 @@
 //! left out stays a hole.
 #![forbid(unsafe_code)]
 
+pub mod cad_cleanup;
 mod centerline;
+pub mod cnc_prep;
 mod contour;
 mod deblock;
 mod fit;
 mod gradient;
 mod group;
+pub mod isolate;
 mod logo;
 mod mosaic;
 mod opaque;
@@ -67,8 +70,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde::{Deserialize, Serialize};
 use vectorcraft_geom::PathData;
 
+pub use cad_cleanup::{CadCleanupOptions, cleanup_paths, has_only_finite_coords};
+pub use cnc_prep::{CncPrepOptions, normalize_for_cnc};
 pub use contour::{Component, Loop, trace_mask};
 pub use gradient::TracedGradient;
+pub use isolate::{SubjectBox, crop_to_subject, detect_subject_box, isolate_foreground};
 pub use mosaic::mosaic;
 pub use opaque::{ALPHA_MAX_DECODE_BYTES, OUTLINE_MAX_ANCHORS, OUTLINE_MAX_PIXELS, decode_alpha, opaque_outline};
 pub use quantize::{FULL_TONE_MAX, Quantized, TRANSPARENT, denoise, quantize};
@@ -86,7 +92,7 @@ use layers::parallel_map;
 use layers::parallel_map_at_most;
 #[cfg(test)]
 pub(crate) use layers::shift_probe;
-pub use params::{Method, Mode, PRESET_NAMES, Palette, TraceParams, enhanced_preset, preset, presets};
+pub use params::{CNC_PRESET_NAMES, CncMode, Method, Mode, PRESET_NAMES, Palette, TraceParams, cnc_presets, enhanced_preset, preset, presets};
 pub use pipeline::{TraceResult, TracedPath, trace, trace_watched, trace_within};
 #[cfg(test)]
 use pipeline::{clear_background, label_extents};

@@ -329,3 +329,56 @@ pub(crate) fn advanced_rows(ui: &mut Ui, params: &mut Value, _data: &RowsData, _
     out.sampler_toggled = toggled;
     out
 }
+
+/// Stage 1–4 CNC & CAD Optimization controls (CNC mode, subject isolation, wood-grain/shadow
+/// normalization, and deterministic CAD vector cleanup tolerances).
+pub(crate) fn cnc_rows(ui: &mut Ui, params: &mut Value) -> RowsOutput {
+    let mut out = RowsOutput::default();
+    let modes = [
+        Entry::new("none".to_string(), tl!("Off")),
+        Entry::new("centerline".to_string(), tl!("Centerline (V-Carve)")),
+        Entry::new("closedProfile".to_string(), tl!("Closed Profile")),
+    ];
+    let current = text(params, "cncMode", "none");
+    let picked = Field::new(tl!("CNC Mode:"))
+        .show(ui, |ui, _| Select::new(tl!("CNC Mode:"), Bind::given(current.clone()), &modes).show(ui).events.committed().cloned())
+        .inner
+        .flatten();
+    if let Some(m) = picked.filter(|m| *m != current) {
+        params["cncMode"] = json!(m);
+        if m == "centerline" {
+            params["fills"] = json!(false);
+            params["strokes"] = json!(true);
+            params["ignoreWhite"] = json!(true);
+            params["cncPreprocess"] = json!(true);
+            params["snapOrthogonal"] = json!(true);
+        } else if m == "closedProfile" {
+            params["fills"] = json!(true);
+            params["strokes"] = json!(false);
+            params["ignoreWhite"] = json!(true);
+            params["cncPreprocess"] = json!(true);
+            params["snapOrthogonal"] = json!(true);
+        }
+        out.picked();
+    }
+    for (key, label) in [
+        ("isolateSubject", tl!("Auto Isolate Subject & Strip Watermarks")),
+        ("cncPreprocess", tl!("Normalize Lighting & Wood Grain")),
+        ("snapOrthogonal", tl!("Snap 0°/90° CAD Lines")),
+    ] {
+        let on = params[key].as_bool().unwrap_or(false);
+        if check(ui, label, on, true) {
+            params[key] = json!(!on);
+            out.picked();
+        }
+    }
+    for spec in [
+        Slider { default: 0.0, ..slider("minPathLength", tl!("Min Length"), 0.0..=60.0, Some("px")) },
+        Slider { default: 0.0, ..slider("minAreaThreshold", tl!("Min Area"), 0.0..=200.0, Some("px²")) },
+        Slider { default: 0.0, ..slider("joinTolerance", tl!("Join Gap"), 0.0..=15.0, Some("px")) },
+        Slider { default: 0.0, ..slider("simplifyTolerance", tl!("Simplify"), 0.0..=5.0, Some("px")) },
+    ] {
+        slider_row(ui, params, spec, true, &mut out);
+    }
+    out
+}

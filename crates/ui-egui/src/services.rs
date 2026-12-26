@@ -26,6 +26,30 @@ pub type ExistsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 pub type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
+/// Request dispatched to the web/host AI proxy (`/api/cnc/lineart` or `/api/cnc/isolate`).
+#[derive(Clone, Debug)]
+pub struct CncAiRequest {
+    pub doc_uid: u64,
+    pub node_id: u64,
+    pub task: &'static str,
+    pub image_bytes: Vec<u8>,
+    pub endpoint: String,
+    pub api_key: String,
+}
+
+/// Async result pushed back into [`Services::cnc_ai_inbox`].
+#[derive(Clone, Debug)]
+pub struct CncAiResponse {
+    pub doc_uid: u64,
+    pub node_id: u64,
+    pub task: &'static str,
+    /// `Ok(Some(png_base64))` uses AI output; `Ok(None)` or `Err` triggers zero-config local deterministic fallback.
+    pub result: Result<Option<String>, String>,
+}
+
+pub type CncAiInbox = Arc<Mutex<Vec<CncAiResponse>>>;
+pub type CncAiFn = Box<dyn Fn(CncAiRequest) + Send + Sync>;
+
 /// Starts a browser download of the bytes under a file name; an error when it couldn't be started
 /// (the save or export then fails as a refused write does: #1693).
 pub type DownloadFn = Box<dyn FnMut(&str, &[u8]) -> Result<(), String>>;
@@ -138,6 +162,10 @@ pub struct Services {
     /// processor, recent commands and frame times, and the hang reports of this session and the
     /// one before). Without it the command copies the version only ([`crate::troubleshooting`]).
     pub troubleshooting: Option<Box<dyn Fn() -> String>>,
+    /// Web/host async dispatcher for Stage 1/2 CNC AI lineart proxy (`/api/cnc/*`).
+    pub cnc_ai: Option<CncAiFn>,
+    /// Responses delivered asynchronously by `cnc_ai`.
+    pub cnc_ai_inbox: Option<CncAiInbox>,
 }
 
 /// The density of a display as far as the host has read it ([`Services::screen_ppi`]).

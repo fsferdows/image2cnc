@@ -314,8 +314,29 @@ fn coherent_ridge_axis(luma: &[i32], w: usize, x: usize, y: usize) -> Option<(is
     None
 }
 
+fn is_stroke_tip(luma: &[i32], w: usize, x: usize, y: usize) -> bool {
+    let at = |dx: isize, dy: isize| luma[(y as isize + dy) as usize * w + (x as isize + dx) as usize];
+    let c = at(0, 0);
+    for (dx, dy) in [(1isize, 0isize), (0, 1), (1, 1), (1, -1)] {
+        let pa = at(-dy, dx);
+        let pb = at(dy, -dx);
+        if (pa - c).abs() < 55 || (pb - c).abs() < 55 || (pa - c).signum() != (pb - c).signum() {
+            continue;
+        }
+        let side = (pa - c).signum();
+        for s in [-1isize, 1isize] {
+            let tail = at(s * dx, s * dy);
+            let ahead = at(-s * dx, -s * dy);
+            if (tail - c).abs() <= 28 && (ahead - c).abs() >= 55 && (ahead - c).signum() == side {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_ring_spike(luma: &[i32], w: usize, x: usize, y: usize) -> bool {
-    if coherent_ridge_axis(luma, w, x, y).is_some() {
+    if coherent_ridge_axis(luma, w, x, y).is_some() || is_stroke_tip(luma, w, x, y) {
         return false;
     }
     let i = y * w + x;
@@ -334,8 +355,13 @@ fn is_ring_spike(luma: &[i32], w: usize, x: usize, y: usize) -> bool {
         return false;
     }
     let (l, r, u, d) = (luma[i - 1], luma[i + 1], luma[i - w], luma[i + w]);
-    let rev_h = (c - l) * (r - c) <= -256 && (c - l).abs().min((c - r).abs()) <= 185 && (l - r).abs() <= 145;
-    let rev_v = (c - u) * (d - c) <= -256 && (c - u).abs().min((c - d).abs()) <= 185 && (u - d).abs() <= 145;
+    // Protect crisp isolated 1-px feature dots/pinholes sitting inside uniform background.
+    let nb_spread = l.max(r).max(u).max(d) - l.min(r).min(u).min(d);
+    if nb_spread <= 24 && (c - (l + r + u + d) / 4).abs() >= 100 {
+        return false;
+    }
+    let rev_h = (c - l) * (r - c) <= -256 && (c - l).abs().min((c - r).abs()) <= 110 && (l - r).abs() <= 120;
+    let rev_v = (c - u) * (d - c) <= -256 && (c - u).abs().min((c - d).abs()) <= 110 && (u - d).abs() <= 120;
     if rev_h || rev_v {
         return true;
     }
@@ -613,5 +639,31 @@ mod tests {
             }
         }
         assert_eq!(out.rgba.chunks(4).map(|p| p[3]).collect::<Vec<_>>(), img.rgba.chunks(4).map(|p| p[3]).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn anti_ring_bw_preserves_crisp_1px_dots_and_line_endpoints() {
+        let mut img = Raster::from_fn(48, 48, |_, _| [250, 250, 250, 255]);
+        // Crisp 1-px dark dot.
+        let dot = img.width as usize * 12 + 12;
+        img.rgba[dot * 4..dot * 4 + 4].copy_from_slice(&[65, 65, 65, 255]);
+        // Crisp 1-px horizontal dark stroke ending at (30, 24).
+        for x in 20..=30 {
+            let idx = 24 * img.width as usize + x;
+            img.rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[75, 75, 75, 255]);
+        }
+        // Mild JPEG-like ring pixel near an adjacent bright edge.
+        for x in 8..16 {
+            let idx = 36 * img.width as usize + x;
+            img.rgba[idx * 4..idx * 4 + 4].copy_from_slice(&[195, 195, 195, 255]);
+        }
+        let mut ring_luma: Vec<i32> = img.rgba.as_chunks::<4>().0.iter().map(|p| i32::from(quantize::luma(*p))).collect();
+        // Set isolated 1-px ringing spike at (12, 34).
+        ring_luma[34 * 48 + 12] = 190;
+
+        assert!(!is_ring_spike(&ring_luma, 48, 12, 12), "1-px crisp dot flagged as JPEG ringing");
+        assert!(!is_ring_spike(&ring_luma, 48, 30, 24), "1-px stroke endpoint flagged as JPEG ringing");
+        assert!(is_ring_spike(&ring_luma, 48, 12, 34), "mild JPEG ringing spike should still be detected");
+        assert!(anti_ring_bw(&img).is_none(), "clean crisp 1-px drawing should not trigger blurring");
     }
 }

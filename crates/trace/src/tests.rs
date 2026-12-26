@@ -4719,3 +4719,119 @@ fn bw_jpeg_feather_silhouette_resists_ringing_and_pinching() {
         assert!((2_800.0..=4_600.0).contains(&black_area), "{name} black area out of expected range: {black_area}");
     }
 }
+
+#[test]
+fn carved_wood_door_cnc_pipeline_strips_noise_and_produces_machine_ready_vectors() {
+    // Realistic 240x320 wooden carved door photograph:
+    // - Room border margin (dark blue-gray wall/floor + chair noise + small isolated edge dots)
+    // - Diagonal shadow lighting gradient across the door
+    // - Pronounced sinusoidal wood grain rings
+    // - Corner watermark/logo at bottom-right inside door margin
+    // - Carved grooves: outer frame, upper curved arch, center horizontal rail, 5 louvre slats, 4 corner beads
+    let (w, h) = (240u32, 320u32);
+    let door_img = Raster::from_fn(w, h, |x, y| {
+        let (fx, fy) = (f64::from(x), f64::from(y));
+        let in_door = (26..214).contains(&x) && (22..298).contains(&y);
+        if !in_door {
+            // Noisy room wallpaper & floor furniture bars outside the door panel.
+            let tile = if (x / 12 + y / 12) % 2 == 0 { 165 } else { 78 };
+            let speck = if ((x * 29 + y * 13) % 19) < 4 { -55 } else { 15 };
+            let r = (tile + speck).clamp(10, 240) as u8;
+            let g = (tile + speck + 4).clamp(10, 240) as u8;
+            let b = (tile + speck + 10).clamp(10, 240) as u8;
+            return [r, g, b, 255];
+        }
+        // Bottom-right corner watermark mark (8x8 dark badge).
+        if (200..210).contains(&x) && (282..292).contains(&y) {
+            return [14, 14, 14, 255];
+        }
+
+        // Diagonal illumination shadow (top-left bright warm oak -> bottom-right shaded oak) + strong wood grain.
+        let diag = (fx - 26.0) / 188.0 * 0.45 + (fy - 22.0) / 276.0 * 0.55;
+        let grain = ((fx * 0.55 + (fy * 0.08).sin() * 5.0).sin() * 34.0 + ((fx * 1.15).cos() * 14.0)) as i32;
+        let base = 200 - (diag * 78.0) as i32 + grain;
+
+        // Carved grooves: 3.2px deep dark channels relative to local wood tone.
+        let frame = ((40.0..=200.0).contains(&fx) && ((fy - 40.0).abs() <= 1.8 || (fy - 280.0).abs() <= 1.8))
+            || ((40.0..=280.0).contains(&fy) && ((fx - 40.0).abs() <= 1.8 || (fx - 200.0).abs() <= 1.8));
+        let arch = {
+            let (dx, dy) = (fx - 120.0, fy - 105.0);
+            let r = (dx * dx + dy * dy).sqrt();
+            (r - 52.0).abs() <= 1.8 && fy <= 105.0
+                || ((105.0..=145.0).contains(&fy) && ((fx - 68.0).abs() <= 1.8 || (fx - 172.0).abs() <= 1.8))
+                || ((68.0..=172.0).contains(&fx) && (fy - 145.0).abs() <= 1.8)
+        };
+        let slats = (0..5).any(|k| {
+            let sy = 172.0 + f64::from(k) * 20.0;
+            (62.0..=178.0).contains(&fx) && (fy - sy).abs() <= 1.7
+        });
+        let beads = [(54.0, 54.0), (186.0, 54.0), (54.0, 266.0), (186.0, 266.0)]
+            .iter()
+            .any(|&(cx, cy)| (((fx - cx).hypot(fy - cy)) - 5.5).abs() <= 1.6);
+
+        let groove = frame || arch || slats || beads;
+        let v = if groove { (base - 115).clamp(8, 120) } else { base.clamp(70, 245) };
+        [v as u8, ((v as f64) * 0.84) as u8, ((v as f64) * 0.65) as u8, 255]
+    });
+
+    // Unfiltered raw photo trace (simulating pre-upgrade jagged raw edge/wood-grain output).
+    let raw_baseline = trace(
+        &door_img,
+        &TraceParams {
+            ignore_white: true,
+            noise: 1,
+            paths: 85.0,
+            corners: 85.0,
+            ..preset("Default").unwrap()
+        },
+    );
+    let raw_color = trace(
+        &door_img,
+        &TraceParams {
+            ignore_white: true,
+            noise: 1,
+            paths: 85.0,
+            ..preset("16 Colors").unwrap()
+        },
+    );
+    assert!(raw_baseline.paths.len() >= 40, "expected raw trace to pick up room/grain fragments, got {}", raw_baseline.paths.len());
+    assert!(raw_color.paths.len() >= 150, "expected raw color trace to fragment heavily, got {}", raw_color.paths.len());
+
+    // Stage 1-4 CNC V-Carve (Centerline): must strip room & corner watermark, normalize grain/shadows,
+    // produce single-line paths (zero double-walling), and snap orthogonal outer frame & slats.
+    let vcarve = trace(&door_img, &preset("CNC V-Carve (Centerline)").unwrap());
+    assert!(!vcarve.paths.is_empty(), "CNC centerline output should preserve carved reliefs");
+    assert!(
+        vcarve.paths.len() * 5 <= raw_baseline.paths.len() && vcarve.paths.len() * 5 <= raw_color.paths.len(),
+        "expected >= 80% path reduction: vcarve={} vs raw_bw={} raw_color={} bounds={:?}",
+        vcarve.paths.len(),
+        raw_baseline.paths.len(),
+        raw_color.paths.len(),
+        vcarve.paths.iter().filter_map(|p| p.path.bounds()).collect::<Vec<_>>()
+    );
+    assert!(vcarve.paths.len() <= 35, "too many fragmented paths in CNC V-Carve: {}", vcarve.paths.len());
+    for tp in &vcarve.paths {
+        assert!(tp.stroke.is_some(), "CNC V-Carve should output single-line stroke toolpaths");
+        let bb = tp.path.bounds().expect("finite path bounds");
+        assert!(bb.x0 >= 20.0 && bb.x1 <= 220.0 && bb.y0 >= 16.0 && bb.y1 <= 304.0, "room clutter leaked into vector: {bb:?}");
+        assert!(!(bb.x0 >= 195.0 && bb.y0 >= 278.0), "corner watermark leaked into vector: {bb:?}");
+        assert!(crate::cad_cleanup::has_only_finite_coords(&tp.path.to_bezpath()));
+    }
+
+    // Stage 1-4 CNC Profile (Closed Loops): must output valid closed loops with zero room/grain artifacts.
+    let profile = trace(&door_img, &preset("CNC Profile (Closed Loops)").unwrap());
+    assert!(!profile.paths.is_empty(), "CNC Closed Profile should preserve carved profile shapes");
+    assert!(
+        profile.paths.len() * 5 <= raw_baseline.paths.len(),
+        "expected >= 80% path reduction: profile={} vs raw={}",
+        profile.paths.len(),
+        raw_baseline.paths.len()
+    );
+    for tp in &profile.paths {
+        let bb = tp.path.bounds().expect("finite profile bounds");
+        assert!(bb.x0 >= 20.0 && bb.x1 <= 220.0 && bb.y0 >= 16.0 && bb.y1 <= 304.0, "room clutter leaked into profile: {bb:?}");
+        assert!(!(bb.x0 >= 195.0 && bb.y0 >= 278.0), "corner watermark leaked into profile: {bb:?}");
+        assert!(tp.path.subpaths.iter().all(|sp| sp.closed), "CNC profile loops must all be closed");
+        assert!(crate::cad_cleanup::has_only_finite_coords(&tp.path.to_bezpath()));
+    }
+}

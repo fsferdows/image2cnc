@@ -38,6 +38,8 @@ pub struct Timer {
     errors: Vec<String>,
     /// How many copies were discarded so far in this round.
     discarded: usize,
+    /// Last recovery write error already shown in the status bar (deduplicates status-bar spam).
+    last_error: Option<String>,
 }
 
 /// The questions about the linked files of a restored document (by uid): the missing files, then
@@ -150,6 +152,7 @@ fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn
             match (r, at) {
                 (Ok(r), _) => {
                     done.finish(&mut app.session);
+                    app.recovery.last_error = None;
                     if show {
                         app.status(format!("Saved recovery data for {title}"));
                     }
@@ -162,9 +165,13 @@ fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn
                 // A store the host installed has no folder to name: the job's own line.
                 (Err(e), None) => {
                     let line = format!("{saving} failed: {e}");
-                    log::warn!("vectorcraft: {line}");
-                    if show {
-                        app.status(line);
+                    let key = format!("storage:{e}");
+                    if app.recovery.last_error.as_deref() != Some(key.as_str()) {
+                        app.recovery.last_error = Some(key);
+                        log::warn!("vectorcraft: {line}");
+                        if show {
+                            app.status(line);
+                        }
                     }
                     Ok(Value::Null)
                 }
@@ -183,19 +190,23 @@ fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn
 /// the recovery folder in use (`place`, from [`recovery::folder`]) and whether the preference or
 /// the app set it.
 fn failed(app: &mut VectorcraftApp, place: Option<&(String, bool)>, e: &str) {
-    match place {
-        Some((folder, true)) => app.status(format!(
+    let line = match place {
+        Some((folder, true)) => format!(
             "Couldn't save recovery data: {e}. Copies go to {folder}, the folder set in Preferences; to use another folder, set Preferences → File Handling → Data Recovery → Folder (recoveryFolder)"
-        )),
-        Some((folder, false)) => app.status(format!(
+        ),
+        Some((folder, false)) => format!(
             "Couldn't save recovery data: {e}. Copies go to {folder}, the default recovery folder; to use another folder, set Preferences → File Handling → Data Recovery → Folder (recoveryFolder)"
-        )),
-        None => app.status(format!("Couldn't save recovery data: {e}")),
-    }
+        ),
+        None => format!("Couldn't save recovery data: {e}"),
+    };
     if let Some((folder, _)) = place {
         named(app, folder);
     }
-    log::warn!("vectorcraft: {}", app.ui.status);
+    if app.recovery.last_error.as_deref() != Some(line.as_str()) {
+        app.recovery.last_error = Some(line.clone());
+        app.status(line);
+        log::warn!("vectorcraft: {}", app.ui.status);
+    }
 }
 
 /// [`failed`] for the copy of document `title` that couldn't be written to folder `place`, shown
@@ -211,9 +222,12 @@ fn copy_failed(app: &mut VectorcraftApp, title: &str, place: &(String, bool), e:
         ),
     };
     named(app, &place.0);
-    log::warn!("vectorcraft: {line}");
-    if show {
-        app.status(line);
+    if app.recovery.last_error.as_deref() != Some(line.as_str()) {
+        app.recovery.last_error = Some(line.clone());
+        log::warn!("vectorcraft: {line}");
+        if show {
+            app.status(line);
+        }
     }
 }
 

@@ -24,7 +24,7 @@ fn seg_dist(p: Point, a: Point, b: Point) -> f64 {
 }
 
 /// Douglas–Peucker on `pts[a..=b]`, marking kept indices.
-fn rdp(pts: &[Point], a: usize, b: usize, tol: f64, keep: &mut [bool]) {
+pub(crate) fn rdp(pts: &[Point], a: usize, b: usize, tol: f64, keep: &mut [bool]) {
     let mut stack = vec![(a, b)];
     while let Some((a, b)) = stack.pop() {
         if b <= a + 1 {

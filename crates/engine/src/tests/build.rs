@@ -9229,6 +9229,32 @@ fn image_trace_release_and_expand() {
     assert!(s.execute("imageTrace.release", &json!({})).is_err());
 }
 
+#[test]
+fn image_trace_expand_cnc_cleanup_removes_noise_and_separates_layers() {
+    let mut s = session();
+    let art = vectorcraft_trace::Raster::from_fn(120, 120, |x, y| {
+        let ring = ((20..100).contains(&x) && ((20..24).contains(&y) || (96..100).contains(&y)))
+            || ((20..100).contains(&y) && ((20..24).contains(&x) || (96..100).contains(&x)));
+        let slat = (35..85).contains(&x) && (58..61).contains(&y);
+        let speck = (5..7).contains(&x) && (5..7).contains(&y);
+        if ring || slat || speck { [10, 10, 10, 255] } else { [255, 255, 255, 255] }
+    });
+    let _img = add_image(&mut s, &art, Affine::IDENTITY);
+    // Trace WITHOUT ignoreWhite to verify CNC expand also strips #ffffff background/hole clutter.
+    s.execute("imageTrace.make", &json!({"preset": "Default", "params": {"ignoreWhite": false, "noise": 1}})).unwrap();
+    let r = s.execute("imageTrace.expand", &json!({"layers": true, "cncCleanup": true, "minPathLength": 15.0, "snapOrthogonal": true})).unwrap();
+    let id = ids(&r)[0];
+    let expanded = node(&s, id);
+    let kids = expanded.children().unwrap();
+    assert!(!kids.is_empty(), "CNC expand produced sublayers");
+    assert!(kids.len() <= 4, "speck and white background noise dropped on CNC expand: got {} children", kids.len());
+    assert!(
+        kids.iter().all(|k| !k.name.as_deref().unwrap_or("").contains("#ffffff")),
+        "CNC expand must strip pure-white background/hole layers when non-white CNC paths exist: {:?}",
+        kids.iter().map(|k| k.name.as_deref()).collect::<Vec<_>>()
+    );
+}
+
 /// Abutting with Fills: the strokes along the edges the paths share sit in a "Seam Fills" group
 /// under the paths, in the lower path's color, and stay under them through Expand by color.
 #[test]

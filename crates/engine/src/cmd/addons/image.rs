@@ -28,6 +28,9 @@ use super::super::{CommandSpec, Result, Session, bad, checked_ids_param, cmd, he
 
 /// Remove Background's command.
 pub const REMOVE_BACKGROUND: &str = "addon.image.removeBackground";
+pub const ISOLATE_SUBJECT: &str = "addon.image.isolateSubject";
+pub const ERASE_MASK: &str = "addon.image.eraseMask";
+pub const CNC_PREPARE: &str = "addon.image.cncPrepare";
 const C: &str = REMOVE_BACKGROUND;
 
 /// The most colors `colors` lists.
@@ -46,6 +49,33 @@ pub fn specs() -> Vec<CommandSpec> {
         "{background?: \"edges\" (default: the most common color along the image's edges; nothing is cleared when the edges hold at least as many clear pixels as pixels of that color) | \"corners\" (the average of the image's four corner pixels that are not clear; nothing is cleared when all four are clear) | \"colors\" (the colors in `colors`), colors?: [color…] or one string of them split by commas or spaces (1 to 16 colors, each a hex color \"#rrggbb\" or \"#rgb\" with or without the # or one of black, white, red, green and blue; needed with background: colors, and checked but not used with edges or corners), contiguous?: bool (true: only background pixels that reach in from an edge are cleared; false: they are cleared wherever they are; true), match?: \"distance\" (default: a color's RGB distance from a background color) | \"channels\" (its largest difference on one of red, green and blue), tolerance?: 0..100 (with distance, % of the largest RGB distance; with channels, % of 255 steps on one channel; a pixel this near a background color is cleared; 10), softness?: 0..100 (% past the tolerance over which pixels fade from cleared to kept; 10), ids?: [id…] (default: the selected images)} make the background of each image transparent in its own pixels, as one undo step: the image stays an image, embedded as a PNG with an alpha channel at the depth of its pixels (16-bit images keep 16 bits and grayscale images stay gray) with the source's color profile and resolution, and a linked image is embedded; a CMYK image, a linked image that shows its preview (embed or relink it first), an image too large to change, a result with no pixel left, and a grayscale image colorized with a process color (which can't colorize gray pixels with transparency) are refused, and an image whose pixels do not change is left as it is (no undo step when none changes) → {changed: the images changed, ids, cleared: the pixels made fully clear in them}",
         has_image,
         remove_background
+    ),
+    cmd!(
+        "addon.image.isolateSubject",
+        "Isolate Subject for CNC",
+        ["Object", "Plug-ins", "Image Tools"],
+        None,
+        "{crop?: bool (true: crop bounds tightly to the detected workpiece while stripping room margins and corner watermarks), ids?: [id...]} isolate the foreground workpiece on each selected image → {changed, ids, width?, height?}",
+        has_image,
+        isolate_subject
+    ),
+    cmd!(
+        "addon.image.eraseMask",
+        "Erase / Mask Brush",
+        [],
+        None,
+        "{points: [[x, y]...], radius?: pt (12), inpaint?: bool (true: fill brushed hardware with surrounding panel surface; false: clear to pure white), ids?: [id...]} mask out door handles, hinges, or unwanted regions on the selected image → {changed, ids}",
+        has_image,
+        erase_mask
+    ),
+    cmd!(
+        "addon.image.cncPrepare",
+        "CNC Clean Lineart",
+        ["Object", "Plug-ins", "Image Tools"],
+        None,
+        "{pngBase64?: string (optional AI-cleaned monochrome PNG bytes), minSpeckle?: px (28), adaptiveRadius?: px (18), adaptiveBias?: number (25), closePasses?: int (1), ids?: [id...]} normalize shadows/wood grain into flat CNC technical lineart → {changed, ids}",
+        has_image,
+        cnc_prepare
     )];
     v.extend(mask::specs());
     v
@@ -691,4 +721,219 @@ fn corner_color(w: usize, h: usize, px: &dyn Fn(usize) -> [u16; 4]) -> Option<[u
         }
     }
     (n > 0).then(|| sums.map(|s| ((s + n / 2) / n) as u16))
+}
+
+// ---------- CNC Stage 1 & Stage 2 Raster Preprocessing ----------
+
+fn to_u8_raster(blob: &ImageBlob, cmd: &str) -> Result<vectorcraft_trace::Raster> {
+    let (px, _, _) = decode(blob, None, cmd)?;
+    let (w, h) = px.dimensions();
+    let rgba = match &*px {
+        Pixels::Eight(img) => img.as_raw().clone(),
+        Pixels::Sixteen(img) => img.as_raw().iter().map(|&v| (v >> 8) as u8).collect(),
+    };
+    vectorcraft_trace::Raster::new(w, h, rgba).map_err(|e| bad(cmd, e.to_string()))
+}
+
+fn encode_raster_png(raster: &vectorcraft_trace::Raster, src_bytes: &[u8], cmd: &str) -> Result<ImageBlob> {
+    let raw = craft_image_codecs::Image::from_raw(
+        raster.width,
+        raster.height,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        raster.rgba.clone(),
+    )
+    .map_err(|e| bad(cmd, e.to_string()))?;
+    let mut png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+        .map_err(|e| bad(cmd, e.to_string()))?;
+    if let Some(r) = ppi::resolution(src_bytes) {
+        png = ppi::with_png_resolution(&png, r);
+    }
+    Ok(ImageBlob::png(png))
+}
+
+fn apply_image_edits(s: &mut Session, label: &str, updates: Vec<(NodeId, ImageBlob, u32, u32, Affine)>) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    s.edit(label, |d, _| {
+        for (id, blob, width, height, xf) in updates {
+            let key = blob.content_key();
+            d.images.entry(key.clone()).or_insert(blob);
+            if let Some(NodeKind::Image(im)) = d.node_mut(id).map(|n| &mut n.kind) {
+                im.key = key;
+                (im.width, im.height, im.xf) = (width, height, xf);
+                im.link = None;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn isolate_subject(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = ISOLATE_SUBJECT;
+    let crop = switch_or(p, "crop", true, CMD)?;
+    let imgs = images(s, p, CMD)?;
+    let mut updates = Vec::with_capacity(imgs.len());
+    for (id, im, blob) in imgs {
+        let raster = to_u8_raster(blob, CMD)?;
+        let (out, x0, y0) = if crop {
+            vectorcraft_trace::crop_to_subject(&raster)
+        } else {
+            (vectorcraft_trace::isolate_foreground(&raster), 0, 0)
+        };
+        let out_blob = encode_raster_png(&out, &blob.bytes, CMD)?;
+        let xf = im.xf * Affine::translate((f64::from(x0), f64::from(y0)));
+        updates.push((id, out_blob, out.width, out.height, xf));
+    }
+    let ids: Vec<u64> = updates.iter().map(|(id, ..)| id.0).collect();
+    let dims = updates.first().map(|(_, _, w, h, _)| (*w, *h));
+    apply_image_edits(s, "Isolate Subject", updates)?;
+    let mut res = json!({ "changed": ids.len(), "ids": ids });
+    if let Some((w, h)) = dims {
+        res["width"] = json!(w);
+        res["height"] = json!(h);
+    }
+    Ok(res)
+}
+
+fn dist_sq_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let (dx, dy) = (bx - ax, by - ay);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= 1e-9 { 0.0 } else { (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0) };
+    let (cx, cy) = (ax + dx * t, ay + dy * t);
+    (px - cx).powi(2) + (py - cy).powi(2)
+}
+
+fn sample_surface_fill(rgba: &[u8], w: i32, h: i32, cx: i32, cy: i32, ring_r: i32) -> [u8; 4] {
+    let (mut rs, mut gs, mut bs, mut n) = (0u32, 0u32, 0u32, 0u32);
+    for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
+        let sx = (cx + dx * ring_r).clamp(0, w - 1) as usize;
+        let sy = (cy + dy * ring_r).clamp(0, h - 1) as usize;
+        let idx = (sy * w as usize + sx) * 4;
+        if let Some(px) = rgba.get(idx..idx + 4)
+            && px[3] >= 128
+        {
+            rs += u32::from(px[0]);
+            gs += u32::from(px[1]);
+            bs += u32::from(px[2]);
+            n += 1;
+        }
+    }
+    std::num::NonZeroU32::new(n).map_or([255, 255, 255, 255], |nz| [(rs / nz) as u8, (gs / nz) as u8, (bs / nz) as u8, 255])
+}
+
+fn parse_doc_points(p: &Value, cmd: &str) -> Result<Vec<vectorcraft_geom::Point>> {
+    let arr = p.get("points").and_then(Value::as_array).ok_or_else(|| bad(cmd, "points array is required"))?;
+    if arr.is_empty() || arr.len() > 100_000 {
+        return Err(bad(cmd, "points must contain 1 to 100000 items"));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let pair = item.as_array().filter(|a| a.len() >= 2).ok_or_else(|| bad(cmd, "point must be [x, y]"))?;
+        let x = pair[0].as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "point x must be finite"))?;
+        let y = pair[1].as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "point y must be finite"))?;
+        out.push(vectorcraft_geom::Point::new(x, y));
+    }
+    Ok(out)
+}
+
+fn erase_mask_on_raster(src: &mut vectorcraft_trace::Raster, pts_px: &[vectorcraft_geom::Point], r_px: f64, inpaint: bool) -> bool {
+    let (w, h) = (src.width as i32, src.height as i32);
+    if w <= 0 || h <= 0 || pts_px.is_empty() {
+        return false;
+    }
+    let r = r_px.clamp(1.0, 512.0);
+    let r2 = r * r;
+    let ring = (r.ceil() as i32 + 3).max(4);
+    let orig = src.rgba.clone();
+    let mut changed = false;
+    let (min_x, max_x, min_y, max_y) = pts_px.iter().fold((w - 1, 0, h - 1, 0), |(x0, x1, y0, y1), pt| {
+        let ir = r.ceil() as i32 + 1;
+        (
+            x0.min((pt.x.floor() as i32 - ir).max(0)),
+            x1.max((pt.x.ceil() as i32 + ir).min(w - 1)),
+            y0.min((pt.y.floor() as i32 - ir).max(0)),
+            y1.max((pt.y.ceil() as i32 + ir).min(h - 1)),
+        )
+    });
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let (fx, fy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            let hit = pts_px.windows(2).any(|seg| dist_sq_to_segment(fx, fy, seg[0].x, seg[0].y, seg[1].x, seg[1].y) <= r2)
+                || pts_px.first().is_some_and(|p0| (fx - p0.x).powi(2) + (fy - p0.y).powi(2) <= r2);
+            if !hit {
+                continue;
+            }
+            let fill = if inpaint { sample_surface_fill(&orig, w, h, x, y, ring) } else { [255, 255, 255, 255] };
+            let idx = (y as usize * src.width as usize + x as usize) * 4;
+            if let Some(dst) = src.rgba.get_mut(idx..idx + 4) {
+                dst.copy_from_slice(&fill);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn erase_mask(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = ERASE_MASK;
+    let doc_pts = parse_doc_points(p, CMD)?;
+    let radius = number_or(p, "radius", 12.0, CMD)?;
+    if !radius.is_finite() || !(0.5..=2500.0).contains(&radius) {
+        return Err(bad(CMD, "`radius` must be between 0.5 and 2500"));
+    }
+    let inpaint = switch_or(p, "inpaint", true, CMD)?;
+    let imgs = images(s, p, CMD)?;
+    let mut updates = Vec::new();
+    for (id, im, blob) in imgs {
+        if im.xf.determinant().abs() < 1e-12 {
+            continue;
+        }
+        let inv = im.xf.inverse();
+        let px_scale = (inv.as_coeffs()[0].hypot(inv.as_coeffs()[1]) + inv.as_coeffs()[2].hypot(inv.as_coeffs()[3])) * 0.5;
+        let pts_px: Vec<_> = doc_pts.iter().map(|&pt| inv * pt).collect();
+        let mut raster = to_u8_raster(blob, CMD)?;
+        if erase_mask_on_raster(&mut raster, &pts_px, radius * px_scale.max(0.05), inpaint) {
+            let out_blob = encode_raster_png(&raster, &blob.bytes, CMD)?;
+            updates.push((id, out_blob, raster.width, raster.height, im.xf));
+        }
+    }
+    let ids: Vec<u64> = updates.iter().map(|(id, ..)| id.0).collect();
+    apply_image_edits(s, "Erase Image Mask", updates)?;
+    Ok(json!({ "changed": ids.len(), "ids": ids }))
+}
+
+fn cnc_prepare(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = CNC_PREPARE;
+    let png_b64 = p.get("pngBase64").and_then(Value::as_str);
+    let defs = vectorcraft_trace::CncPrepOptions::default();
+    let opts = vectorcraft_trace::CncPrepOptions {
+        min_speckle: (number_or(p, "minSpeckle", defs.min_speckle as f64, CMD)? as usize).clamp(1, 10_000),
+        adaptive_radius: (number_or(p, "adaptiveRadius", defs.adaptive_radius as f64, CMD)? as usize).clamp(3, 128),
+        adaptive_bias: number_or(p, "adaptiveBias", f64::from(defs.adaptive_bias), CMD)?.clamp(1.0, 90.0) as f32,
+        close_passes: (number_or(p, "closePasses", defs.close_passes as f64, CMD)? as usize).clamp(0, 6),
+    };
+    let imgs = images(s, p, CMD)?;
+    let mut updates = Vec::with_capacity(imgs.len());
+    if let Some(b64) = png_b64 {
+        let bytes = vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(CMD, "invalid pngBase64"))?;
+        let ai_img = vectorcraft_trace::Raster::decode(&bytes).map_err(|e| bad(CMD, format!("invalid AI PNG: {e}")))?;
+        for (id, im, blob) in imgs {
+            let out_blob = encode_raster_png(&ai_img, &blob.bytes, CMD)?;
+            let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width) / f64::from(ai_img.width.max(1)), f64::from(im.height) / f64::from(ai_img.height.max(1)));
+            updates.push((id, out_blob, ai_img.width, ai_img.height, xf));
+        }
+    } else {
+        for (id, im, blob) in imgs {
+            let raster = to_u8_raster(blob, CMD)?;
+            let clean = vectorcraft_trace::normalize_for_cnc(&raster, &opts);
+            let out_blob = encode_raster_png(&clean, &blob.bytes, CMD)?;
+            updates.push((id, out_blob, clean.width, clean.height, im.xf));
+        }
+    }
+    let ids: Vec<u64> = updates.iter().map(|(id, ..)| id.0).collect();
+    apply_image_edits(s, "CNC Clean Lineart", updates)?;
+    Ok(json!({ "changed": ids.len(), "ids": ids }))
 }

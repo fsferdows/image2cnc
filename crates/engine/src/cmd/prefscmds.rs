@@ -448,6 +448,9 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("appendConverted", "File Handling", "Files", "Mark Older Files as [Converted] When Opened", bool),
     // Native saves (`document.save {compress}`)
     p!("useCompression", "File Handling", "Files", "Use Compression", bool),
+    // Stage 2 CNC AI optional overrides
+    p!("cncAiEndpoint", "File Handling", "CNC & AI Pipeline", "AI Proxy / Lineart URL", text),
+    p!("cncAiApiKey", "File Handling", "CNC & AI Pipeline", "BYOK AI API Key (Optional)", text),
     // The W/H link of the Transform panel, the Properties panel and the Control bar
     p!("constrainProportions", "General", "Transform Panel", "Constrain Width and Height Proportions", bool),
     p!("singleCornerRadius", "General", "Transform Panel", "Single Corner Radius", bool),

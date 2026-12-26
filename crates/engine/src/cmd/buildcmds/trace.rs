@@ -408,6 +408,16 @@ fn trace_params(s: &Session, c: &str, p: &Value) -> Result<tr::TraceParams> {
     if !(params.stroke_width.is_finite() && params.stroke_width > 0.0) {
         return Err(bad(c, "strokeWidth must be a positive number of pixels"));
     }
+    for (label, val) in [
+        ("minPathLength", params.min_path_length),
+        ("minAreaThreshold", params.min_area_threshold),
+        ("joinTolerance", params.join_tolerance),
+        ("simplifyTolerance", params.simplify_tolerance),
+    ] {
+        if !(val.is_finite() && val >= 0.0) {
+            return Err(bad(c, format!("{label} must be a non-negative finite number")));
+        }
+    }
     // A color group is refused unless the trace uses it: Color mode with Document Library and the
     // document's swatches.
     if params.color_group.as_deref().is_some_and(|g| !g.is_empty()) {
@@ -2307,11 +2317,214 @@ pub(super) fn trace_release(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "ids": ids_json(&ids) }))
 }
 
+fn cnc_cleanup_opts_for_expand(orig: &Node, p: &Value) -> tr::cad_cleanup::CadCleanupOptions {
+    let num = |k: &str, d: f64| p.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(d);
+    let bool_or = |k: &str, d: bool| p.get(k).and_then(Value::as_bool).unwrap_or(d);
+    let stored = orig.extras().trace.as_deref().and_then(|t| t.get("params"));
+    let snum = |k: &str, d: f64| stored.and_then(|v| v.get(k)).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(d);
+    let sbool = |k: &str, d: bool| stored.and_then(|v| v.get(k)).and_then(Value::as_bool).unwrap_or(d);
+    let scale = orig
+        .children()
+        .and_then(|c| c.first())
+        .and_then(|img| match &img.kind {
+            NodeKind::Image(im) => {
+                let [a, b, c, d, _, _] = im.xf.as_coeffs();
+                Some(((a.hypot(b) + c.hypot(d)) * 0.5).clamp(0.05, 50.0))
+            }
+            _ => None,
+        })
+        .unwrap_or(1.0);
+    tr::cad_cleanup::CadCleanupOptions {
+        min_path_length: num("minPathLength", snum("minPathLength", 12.0)) * scale,
+        min_area_threshold: num("minAreaThreshold", snum("minAreaThreshold", 25.0)) * scale * scale,
+        join_tolerance: num("joinTolerance", snum("joinTolerance", 4.0)) * scale,
+        simplify_tolerance: num("simplifyTolerance", snum("simplifyTolerance", 1.1)) * scale,
+        snap_orthogonal: bool_or("snapOrthogonal", sbool("snapOrthogonal", true)),
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct ExpandStyle {
+    fill: Paint,
+    stroke: Paint,
+    stroke_width: f64,
+    cap: LineCap,
+    join: LineJoin,
+    fill_rule: vectorcraft_geom::FillRule,
+    is_stroke: bool,
+    is_white_fill: bool,
+}
+
+fn encode_style_color(idx: usize) -> [u8; 3] {
+    [((idx >> 16) & 0xFF) as u8, ((idx >> 8) & 0xFF) as u8, (idx & 0xFF) as u8]
+}
+
+fn decode_style_index(c: [u8; 3]) -> usize {
+    (usize::from(c[0]) << 16) | (usize::from(c[1]) << 8) | usize::from(c[2])
+}
+
+fn expand_style_key(meta: &mut Vec<ExpandStyle>, style: ExpandStyle) -> [u8; 3] {
+    if let Some(idx) = meta.iter().position(|s| {
+        s.is_stroke == style.is_stroke
+            && s.fill == style.fill
+            && s.stroke == style.stroke
+            && (s.stroke_width - style.stroke_width).abs() < 1e-4
+            && s.cap == style.cap
+            && s.join == style.join
+            && s.fill_rule == style.fill_rule
+    }) {
+        return encode_style_color(idx);
+    }
+    let idx = meta.len();
+    meta.push(style);
+    encode_style_color(idx)
+}
+
+fn collect_expand_path_nodes(node: &Arc<Node>, out: &mut Vec<tr::TracedPath>, meta: &mut Vec<ExpandStyle>) -> Option<()> {
+    match &node.kind {
+        NodeKind::Path { path, rule, .. } => {
+            let fill = node.appearance.fill_paint();
+            let stroke = node.appearance.stroke_paint();
+            let st_layer = node.appearance.stroke();
+            let sw = st_layer.map_or(1.0, |s| s.width.max(0.1));
+            let cap = st_layer.map_or(LineCap::Round, |s| s.cap);
+            let join = st_layer.map_or(LineJoin::Round, |s| s.join);
+            let is_stroke = stroke != Paint::None && fill == Paint::None;
+            let paint_rgb = if is_stroke { stroke.color() } else { fill.color().or_else(|| stroke.color()) };
+            let [r, g, b, _] = paint_rgb.map_or([0, 0, 0, 255], |c| c.to_rgba8(1.0));
+            let is_white_fill = !is_stroke && r >= 248 && g >= 248 && b >= 248;
+            let key_color =
+                expand_style_key(meta, ExpandStyle { fill, stroke, stroke_width: sw, cap, join, fill_rule: *rule, is_stroke, is_white_fill });
+            out.push(tr::TracedPath {
+                path: path.clone(),
+                color: key_color,
+                pixels: 0,
+                stroke: is_stroke.then_some(sw),
+                shape: None,
+                gradient: None,
+                square_caps: cap == LineCap::Square,
+            });
+            Some(())
+        }
+        NodeKind::Compound { children, rule } => {
+            let mut subpaths = Vec::new();
+            for ch in children {
+                match &ch.kind {
+                    NodeKind::Path { path, clipping: false, guide: false, .. } => subpaths.extend(path.subpaths.iter().cloned()),
+                    _ => return None,
+                }
+            }
+            if subpaths.is_empty() {
+                return None;
+            }
+            let fill = node.appearance.fill_paint();
+            let stroke = node.appearance.stroke_paint();
+            let st_layer = node.appearance.stroke();
+            let sw = st_layer.map_or(1.0, |s| s.width.max(0.1));
+            let cap = st_layer.map_or(LineCap::Round, |s| s.cap);
+            let join = st_layer.map_or(LineJoin::Round, |s| s.join);
+            let is_stroke = stroke != Paint::None && fill == Paint::None;
+            let paint_rgb = if is_stroke { stroke.color() } else { fill.color().or_else(|| stroke.color()) };
+            let [r, g, b, _] = paint_rgb.map_or([0, 0, 0, 255], |c| c.to_rgba8(1.0));
+            let is_white_fill = !is_stroke && r >= 248 && g >= 248 && b >= 248;
+            let key_color =
+                expand_style_key(meta, ExpandStyle { fill, stroke, stroke_width: sw, cap, join, fill_rule: *rule, is_stroke, is_white_fill });
+            out.push(tr::TracedPath {
+                path: vectorcraft_geom::PathData::new(subpaths),
+                color: key_color,
+                pixels: 0,
+                stroke: is_stroke.then_some(sw),
+                shape: None,
+                gradient: None,
+                square_caps: cap == LineCap::Square,
+            });
+            Some(())
+        }
+        NodeKind::Group { children, .. } if !is_seam_fills(node) => {
+            for ch in children {
+                collect_expand_path_nodes(ch, out, meta)?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn cleanup_expand_items(d: &mut Document, orig: &Node, items: Vec<Arc<Node>>, opts: &tr::cad_cleanup::CadCleanupOptions) -> Vec<Arc<Node>> {
+    let mut seam_keep = Vec::new();
+    let mut keep_other = Vec::new();
+    let mut traced = Vec::new();
+    let mut meta: Vec<ExpandStyle> = Vec::new();
+    for item in items {
+        if is_seam_fills(&item) {
+            seam_keep.push(item);
+            continue;
+        }
+        let mut sub_traced = Vec::new();
+        let mut sub_meta = meta.clone();
+        if collect_expand_path_nodes(&item, &mut sub_traced, &mut sub_meta).is_some() && !sub_traced.is_empty() {
+            traced.extend(sub_traced);
+            meta = sub_meta;
+        } else {
+            keep_other.push(item);
+        }
+    }
+    if traced.is_empty() {
+        seam_keep.extend(keep_other);
+        return seam_keep;
+    }
+    let ignore_white = orig.extras().trace.as_deref().and_then(|t| t.pointer("/params/ignoreWhite")).and_then(Value::as_bool).unwrap_or(true);
+    // Strip pure-white background/hole fill shapes when darker/colored CNC paths exist and white is ignored.
+    if ignore_white {
+        let has_non_white = traced.iter().any(|tp| meta.get(decode_style_index(tp.color)).is_none_or(|s| !s.is_white_fill));
+        if has_non_white {
+            traced.retain(|tp| meta.get(decode_style_index(tp.color)).is_none_or(|s| !s.is_white_fill));
+        }
+    }
+    tr::cad_cleanup::cleanup_paths(&mut traced, opts);
+    let cleaned_nodes = traced.into_iter().map(|tp| {
+        let style = meta.get(decode_style_index(tp.color)).cloned().unwrap_or(ExpandStyle {
+            fill: Paint::solid(Color::BLACK),
+            stroke: Paint::None,
+            stroke_width: 1.0,
+            cap: LineCap::Round,
+            join: LineJoin::Round,
+            fill_rule: vectorcraft_geom::FillRule::NonZero,
+            is_stroke: false,
+            is_white_fill: false,
+        });
+        let mut n = shape_node(d, tp.path, None);
+        if let NodeKind::Path { rule, .. } = &mut n.kind {
+            *rule = style.fill_rule;
+        }
+        if style.is_stroke || tp.stroke.is_some() {
+            let s_paint = if style.stroke != Paint::None { style.stroke } else { Paint::solid(Color::BLACK) };
+            n.appearance = Appearance {
+                items: vec![AppearanceItem::Stroke(StrokeLayer {
+                    cap: if tp.square_caps { LineCap::Square } else { style.cap },
+                    join: style.join,
+                    ..StrokeLayer::new(s_paint, tp.stroke.unwrap_or(style.stroke_width))
+                })],
+                ..Default::default()
+            }
+            .into();
+        } else {
+            n.appearance = fill_only(style.fill).into();
+        }
+        Arc::new(n)
+    });
+    let mut out = seam_keep;
+    out.extend(cleaned_nodes);
+    out.extend(keep_other);
+    out
+}
+
 pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "imageTrace.expand";
     let by_color = by_color_param(C, p)?;
     let layers_mode = ExpandLayers::from_flags(layers_param(C, p)?, by_color);
     let effective_by_color = by_color || layers_mode == ExpandLayers::Colors;
+    let cnc_cleanup = switch_or(p, "cncCleanup", false, C)?;
     let targets = trace_targets(s, p)?;
     if effective_by_color {
         // A trace made with Auto Grouping is refused even when none of its paths were grouped.
@@ -2324,14 +2537,22 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, LIVE_PATHFINDER_BY_COLOR));
         }
     }
-    let open_layers = s.edit("Expand Image Trace", |d, sel| {
+    let open_layers = s.edit(if cnc_cleanup { "Expand & Optimize for CNC" } else { "Expand Image Trace" }, |d, sel| {
         if layers_mode == ExpandLayers::None {
             for g in &targets {
+                let orig = d.node(*g).cloned().ok_or(EngineError::NoNode(*g))?;
+                let items = orig.children().cloned().unwrap_or_default().into_iter().filter(|c| !matches!(c.kind, NodeKind::Image(_))).collect();
+                let items = if cnc_cleanup {
+                    let opts = cnc_cleanup_opts_for_expand(&orig, p);
+                    cleanup_expand_items(d, &orig, items, &opts)
+                } else {
+                    items
+                };
                 let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
                 n.name = None;
                 n.extras_mut().trace = None;
                 if let Some(ch) = n.children_mut() {
-                    ch.retain(|c| !matches!(c.kind, NodeKind::Image(_)));
+                    *ch = items;
                 }
                 if by_color {
                     let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
@@ -2352,6 +2573,10 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             let has_pathfinder = vectorcraft_render::effects::has_pathfinder(&orig);
             let mut items = orig.children().cloned().unwrap_or_default();
             items.retain(|c| !matches!(c.kind, NodeKind::Image(_)));
+            if cnc_cleanup {
+                let opts = cnc_cleanup_opts_for_expand(&orig, p);
+                items = cleanup_expand_items(d, &orig, items, &opts);
+            }
             let color = state.layers.next_color();
             let placeholder = group_node_to_layer(orig, color, Some(TRACE_NAME.into()), vec![]);
             state.layers.add(&placeholder);
@@ -2668,4 +2893,92 @@ mod trace_limit_tests {
     // A 4000 × 3000 photo at Limited 64 colors, Paths 90, Corners 25 and Noise 4 makes about
     // 1.9 million anchors, which must fit; the limit still guards memory (about 90 bytes an anchor). Checked when the tests build.
     const _: () = assert!(MAX_TRACE_ANCHORS >= 2_000_000 && MAX_TRACE_ANCHORS <= 16_000_000);
+}
+
+#[cfg(test)]
+mod cnc_cleanup_tests {
+    use super::*;
+    use vectorcraft_geom::{FillRule, PathData, SubPath};
+
+    #[test]
+    fn cnc_cleanup_opts_respects_explicit_zero_thresholds() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut orig = Node::new(d.alloc_id(), NodeKind::Group { children: vec![], clip: false });
+        orig.extras_mut().trace = Some(Box::new(json!({
+            "params": {
+                "minPathLength": 0.0,
+                "minAreaThreshold": 0.0,
+                "joinTolerance": 0.0,
+                "simplifyTolerance": 0.0,
+                "snapOrthogonal": false
+            }
+        })));
+        let opts = cnc_cleanup_opts_for_expand(&orig, &json!({}));
+        assert_eq!(opts.min_path_length, 0.0);
+        assert_eq!(opts.min_area_threshold, 0.0);
+        assert_eq!(opts.join_tolerance, 0.0);
+        assert_eq!(opts.simplify_tolerance, 0.0);
+        assert!(!opts.snap_orthogonal);
+    }
+
+    #[test]
+    fn cleanup_expand_items_preserves_seams_compounds_caps_and_ignore_white_false() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut orig = Node::new(d.alloc_id(), NodeKind::Group { children: vec![], clip: false });
+        orig.extras_mut().trace = Some(Box::new(json!({ "params": { "ignoreWhite": false } })));
+
+        // Seam Fills group must remain first (underneath vector paths).
+        let mut seams = Node::new(d.alloc_id(), NodeKind::Group { children: vec![], clip: true });
+        seams.name = Some(SEAM_FILLS_NAME.into());
+
+        // Compound shape (outer + hole) with EvenOdd fill rule.
+        let outer = SubPath::polyline(&[Point::new(10.0, 10.0), Point::new(90.0, 10.0), Point::new(90.0, 90.0), Point::new(10.0, 90.0)], true);
+        let hole = SubPath::polyline(&[Point::new(30.0, 30.0), Point::new(30.0, 70.0), Point::new(70.0, 70.0), Point::new(70.0, 30.0)], true);
+        let c_outer = Arc::new(Node::path(d.alloc_id(), PathData::single(outer), fill_only(Paint::solid(Color::BLACK))));
+        let c_hole = Arc::new(Node::path(d.alloc_id(), PathData::single(hole), fill_only(Paint::solid(Color::BLACK))));
+        let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![c_outer, c_hole], rule: FillRule::EvenOdd });
+        compound.appearance = fill_only(Paint::solid(Color::BLACK)).into();
+
+        // White shape when ignoreWhite == false.
+        let white_path = PathData::single(SubPath::polyline(
+            &[Point::new(110.0, 10.0), Point::new(160.0, 10.0), Point::new(160.0, 60.0), Point::new(110.0, 60.0)],
+            true,
+        ));
+        let white_rect = Arc::new(Node::path(d.alloc_id(), white_path, fill_only(Paint::solid(Color::WHITE))));
+
+        // Stroked line with LineCap::Square.
+        let stroke_path = PathData::single(SubPath::polyline(&[Point::new(10.0, 120.0), Point::new(120.0, 120.0)], false));
+        let mut stroke_node = shape_node(&mut d, stroke_path, None);
+        stroke_node.appearance = Appearance {
+            items: vec![AppearanceItem::Stroke(StrokeLayer {
+                cap: LineCap::Square,
+                join: LineJoin::Round,
+                ..StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 2.5)
+            })],
+            ..Default::default()
+        }
+        .into();
+
+        let opts = tr::cad_cleanup::CadCleanupOptions {
+            min_path_length: 4.0,
+            min_area_threshold: 4.0,
+            join_tolerance: 1.0,
+            simplify_tolerance: 0.0,
+            snap_orthogonal: false,
+        };
+        let cleaned = cleanup_expand_items(&mut d, &orig, vec![Arc::new(seams), Arc::new(compound), white_rect, Arc::new(stroke_node)], &opts);
+
+        assert!(is_seam_fills(&cleaned[0]), "Seam Fills must stay below vector paths at index 0");
+        assert_eq!(cleaned.len(), 4, "expected seams + compound + white rect + stroke, got {}", cleaned.len());
+        match &cleaned[1].kind {
+            NodeKind::Path { path, rule, .. } => {
+                assert_eq!(path.subpaths.len(), 2, "compound hole lost in expand cleanup");
+                assert_eq!(*rule, FillRule::EvenOdd);
+            }
+            other => panic!("expected compound path node, got {other:?}"),
+        }
+        let white_fill = cleaned[2].appearance.fill_paint().color().unwrap();
+        assert_eq!(white_fill.to_rgba8(1.0), [255, 255, 255, 255], "white fill dropped despite ignoreWhite=false");
+        assert_eq!(cleaned[3].appearance.stroke().unwrap().cap, LineCap::Square, "Square line cap lost");
+    }
 }

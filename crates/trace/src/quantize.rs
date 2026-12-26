@@ -66,7 +66,7 @@ pub(crate) fn quantize_keeping_bw(img: &Raster, params: &TraceParams) -> (Quanti
     match params.mode {
         Mode::BlackAndWhite => {
             let t = params.threshold;
-            let tone = bw_tone_field(img, params);
+            let tone = if params.cnc_preprocess { None } else { bw_tone_field(img, params) };
             let labels = match &tone {
                 Some(tones) => px
                     .zip(tones)

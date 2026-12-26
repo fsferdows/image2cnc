@@ -218,7 +218,7 @@ impl Target {
 }
 
 /// Whether any selected object is an Image Trace object.
-fn any_trace_selected(app: &VectorcraftApp) -> bool {
+pub(crate) fn any_trace_selected(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
 }
 
@@ -621,8 +621,113 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
         if Button::new(tl!("Expand")).show(ui).clicked() {
             run_reporting(app, "imageTrace.expand", json!({ "layers": true }));
         }
+        if Button::new(tl!("Expand & Optimize for CNC"))
+            .tooltip(tl!("Run CAD cleanup (stitch, denoise, simplify, 0°/90° snap) and expand into editable vector layers"))
+            .show(ui)
+            .clicked()
+        {
+            run_reporting(app, "imageTrace.expand", json!({ "layers": true, "cncCleanup": true }));
+        }
     });
     true
+}
+
+/// Dispatch Stage 2 AI Clean Lineart via `/api/cnc/lineart` (web proxy or BYOK override) with
+/// automatic zero-config fallback to deterministic local `addon.image.cncPrepare`.
+pub(crate) fn run_cnc_ai_lineart(app: &mut VectorcraftApp) -> Result<Value, String> {
+    let Some(st) = app.session.active() else { return Err("no document".into()) };
+    let target_img = st.selection.objects.iter().find_map(|id| {
+        let n = st.doc.node(*id)?;
+        let NodeKind::Image(im) = &n.kind else { return None };
+        let blob = st.doc.images.get(&im.key)?;
+        Some((st.uid, id.0, blob.bytes.as_ref().clone()))
+    });
+    let Some((doc_uid, node_id, image_bytes)) = target_img else {
+        return Err("select an image".into());
+    };
+    if let Some(dispatch) = &app.services.cnc_ai {
+        let req = crate::services::CncAiRequest {
+            doc_uid,
+            node_id,
+            task: "lineart",
+            image_bytes,
+            endpoint: app.session.prefs.cnc_ai_endpoint.clone(),
+            api_key: app.session.prefs.cnc_ai_api_key.clone(),
+        };
+        dispatch(req);
+        app.status("Running CNC Clean Lineart (AI proxy with local fallback)…");
+        Ok(json!({ "pending": true, "id": node_id }))
+    } else {
+        let r = app.run("addon.image.cncPrepare", json!({ "ids": [node_id] }))?;
+        app.status("Applied deterministic local CNC lineart cleanup");
+        Ok(r)
+    }
+}
+
+fn apply_cnc_preset_params(params: &mut Value, name: &str) {
+    let centerline = name.contains("V-Carve") || name.contains("Centerline");
+    let updates = if centerline {
+        json!({
+            "mode": "blackAndWhite",
+            "threshold": 128,
+            "paths": 45.0,
+            "corners": 80.0,
+            "noise": 40,
+            "ignoreWhite": true,
+            "snapCurvesToLines": true,
+            "fills": false,
+            "strokes": true,
+            "strokeWidth": 120.0,
+            "isolateSubject": true,
+            "cncPreprocess": true,
+            "cncMode": "centerline",
+            "minPathLength": 16.0,
+            "minAreaThreshold": 25.0,
+            "joinTolerance": 5.0,
+            "simplifyTolerance": 1.2,
+            "snapOrthogonal": true
+        })
+    } else {
+        json!({
+            "mode": "blackAndWhite",
+            "threshold": 128,
+            "paths": 45.0,
+            "corners": 80.0,
+            "noise": 50,
+            "ignoreWhite": true,
+            "snapCurvesToLines": true,
+            "fills": true,
+            "strokes": false,
+            "isolateSubject": true,
+            "cncPreprocess": true,
+            "cncMode": "closedProfile",
+            "minPathLength": 16.0,
+            "minAreaThreshold": 49.0,
+            "joinTolerance": 5.0,
+            "simplifyTolerance": 1.2,
+            "snapOrthogonal": true
+        })
+    };
+    if let (Some(dst), Some(src)) = (params.as_object_mut(), updates.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+fn trace_with_expand(app: &mut VectorcraftApp, st: &mut TraceUi, auto_expand: bool) {
+    if !auto_expand {
+        trace(app, st);
+        return;
+    }
+    if color_group(app, &st.params).is_none() && !st.params["colorGroup"].is_null() {
+        st.params["colorGroup"] = Value::Null;
+    }
+    let list = presets(app);
+    let known = find_preset(&list.presets, &st.preset).map(|p| p.0.as_str());
+    let preset = known.filter(|_| st.preset != "Custom").unwrap_or("Default");
+    let p = json!({ "preset": preset, "params": st.params, "view": st.view.id(), "layers": true });
+    run_reporting(app, "imageTrace.makeAndExpand", p);
 }
 
 fn trace(app: &mut VectorcraftApp, st: &mut TraceUi) {
@@ -836,25 +941,29 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         sync_with_object(&mut st, &t, &list.presets, &changes)
     };
     let preview = app.ui.image_trace_preview;
-    let mut actions = (false, false, false);
+    let mut auto_expand = app.ui.image_trace_auto_expand;
+    let mut actions = (false, false, false, false);
     let stack = Stack::new().label(tl!("Image Trace")).fill().scroll(Scroll::vertical());
     let env = Env::of(ui);
     let settings_row = env.tokens.size.control.md + env.tokens.space.gap.row;
+    let mut measure_auto = auto_expand;
     let footer = Stack::new().id_salt("trace-footer-measure").measure_in(ui, Proposal::Width(ui.available_width()), |ui, _| {
-        show_footer(ui, preview, &t);
+        show_footer(ui, preview, &mut measure_auto, &t);
     });
     let compact_offset = ui.scope_id().with("trace-compact-offset");
     let settings = if ui.available_height() >= footer.y + settings_row {
         if !ui.is_sizing_pass() {
             ui.ctx().data_mut(|data| data.remove::<ScrollPos>(compact_offset));
         }
-        stack.footer(|ui, _| actions = show_footer(ui, preview, &t)).show(ui, |ui, _| show_settings(app, ui, &mut st, &list, &t))
+        stack
+            .footer(|ui, _| actions = show_footer(ui, preview, &mut auto_expand, &t))
+            .show(ui, |ui, _| show_settings(app, ui, &mut st, &list, &t))
     } else {
         // When the footer moves into the scroll area, start with its actions in view.
         let before = ui.ctx().data(|data| data.get_temp(compact_offset)).unwrap_or_default();
         let mut offset = before;
         let shown = CompactSettings::new(Bind::bound(&mut offset)).show(ui, |ui, _| {
-            actions = show_actions(ui, preview, &t);
+            actions = show_actions(ui, preview, &mut auto_expand, &t);
             Divider::horizontal().show(ui);
             show_settings(app, ui, &mut st, &list, &t)
         });
@@ -863,8 +972,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         shown
     };
+    app.ui.image_trace_auto_expand = auto_expand;
     let (mut retrace, held) = settings.inner.unwrap_or_default();
-    let (preview_toggled, trace_clicked, expand_clicked) = actions;
+    let (preview_toggled, trace_clicked, expand_clicked, expand_cnc_clicked) = actions;
     if !ui.is_sizing_pass() {
         hold_source(app, t.any_trace && held);
     }
@@ -872,10 +982,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         run_reporting(app, "imageTrace.preview", json!({}));
     }
     if trace_clicked {
-        trace(app, &mut st);
+        trace_with_expand(app, &mut st, app.ui.image_trace_auto_expand);
     }
     if expand_clicked {
         run_reporting(app, "imageTrace.expand", json!({ "layers": true }));
+    }
+    if expand_cnc_clicked {
+        run_reporting(app, "imageTrace.expand", json!({ "layers": true, "cncCleanup": true }));
     }
     // Preview turned on (the checkbox, `imageTrace.preview` or `ui.set`): the selected object is
     // traced with the settings that waited in the panel. With no Image Trace object selected, it is
@@ -941,17 +1054,19 @@ impl Component for CompactSettings<'_> {
 
 impl Container for CompactSettings<'_> {}
 
-fn show_footer(ui: &mut Ui, preview: bool, target: &Target) -> (bool, bool, bool) {
+fn show_footer(ui: &mut Ui, preview: bool, auto_expand: &mut bool, target: &Target) -> (bool, bool, bool, bool) {
     Divider::horizontal().show(ui);
-    show_actions(ui, preview, target)
+    show_actions(ui, preview, auto_expand, target)
 }
 
-fn show_actions(ui: &mut Ui, preview: bool, target: &Target) -> (bool, bool, bool) {
+fn show_actions(ui: &mut Ui, preview: bool, auto_expand: &mut bool, target: &Target) -> (bool, bool, bool, bool) {
     let mut value = preview;
     let mut trace_clicked = false;
     let mut expand_clicked = false;
+    let mut expand_cnc_clicked = false;
     Row::new().wrap(true).show(ui, |ui, _| {
         Checkbox::new(Bind::bound(&mut value)).label(tl!("Preview")).show(ui);
+        Checkbox::new(Bind::bound(auto_expand)).label(tl!("Auto-Expand")).show(ui);
         let can_trace = target.is_trace || target.is_image;
         let mut trace_button = Button::new(tl!("Trace")).enabled(can_trace);
         if !can_trace {
@@ -960,8 +1075,13 @@ fn show_actions(ui: &mut Ui, preview: bool, target: &Target) -> (bool, bool, boo
         trace_clicked = trace_button.show(ui).clicked();
         expand_clicked =
             Button::new(tl!("Expand")).enabled(target.any_trace).tooltip(tl!("Separate traced components into editable layers")).show(ui).clicked();
+        expand_cnc_clicked = Button::new(tl!("Expand & Optimize for CNC"))
+            .enabled(target.any_trace)
+            .tooltip(tl!("Run CAD cleanup (noise filter, endpoint join, RDP simplify, 0°/90° snap) and expand into editable vector layers"))
+            .show(ui)
+            .clicked();
     });
-    (value != preview, trace_clicked, expand_clicked)
+    (value != preview, trace_clicked, expand_clicked, expand_cnc_clicked)
 }
 
 fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: &PresetList, t: &Target) -> (bool, bool) {
@@ -1040,9 +1160,49 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
         .show(ui, |ui, _| rows::advanced_rows(ui, &mut st.params, &data, RowsHost::Panel, Some(sampler)))
         .inner
         .unwrap_or_default();
+    let mut cnc_action: Option<&'static str> = None;
+    let mut cnc_preset: Option<&'static str> = None;
+    let cnc = Section::new(tl!("CNC & CAD Optimization"))
+        .open(Bind::bound(&mut app.ui.image_trace_cnc_open))
+        .show(ui, |ui, _| {
+            Row::new().wrap(true).show(ui, |ui, _| {
+                if Button::new(tl!("CNC V-Carve")).tooltip(tl!("Single-line centerline toolpaths for V-Carving & engraving")).show(ui).clicked() {
+                    cnc_preset = Some("CNC V-Carve (Centerline)");
+                }
+                if Button::new(tl!("CNC Profile")).tooltip(tl!("Clean closed loops for pocketing & profile cuts")).show(ui).clicked() {
+                    cnc_preset = Some("CNC Profile (Closed Loops)");
+                }
+            });
+            Row::new().wrap(true).show(ui, |ui, _| {
+                let on_img = t.is_image;
+                if Button::new(tl!("Isolate Subject")).enabled(on_img).tooltip(tl!("Auto-crop workpiece and strip watermarks")).show(ui).clicked() {
+                    cnc_action = Some("addon.image.isolateSubject");
+                }
+                if Button::new(tl!("Perspective Crop")).enabled(on_img).tooltip(tl!("4-corner perspective rectification")).show(ui).clicked() {
+                    cnc_action = Some("ui.perspectiveCrop");
+                }
+                if Button::new(tl!("Erase Mask")).enabled(on_img).tooltip(tl!("Brush out door handles, hinges, or hardware")).show(ui).clicked() {
+                    cnc_action = Some("ui.imageEraseBrush");
+                }
+                if Button::new(tl!("Clean Lineart")).enabled(on_img).tooltip(tl!("AI proxy or deterministic local grain/shadow cleanup")).show(ui).clicked() {
+                    cnc_action = Some("ui.cncAiLineart");
+                }
+            });
+            rows::cnc_rows(ui, &mut st.params)
+        })
+        .inner
+        .unwrap_or_default();
+    if let Some(name) = cnc_preset {
+        apply_cnc_preset_params(&mut st.params, name);
+        st.preset = "Custom".into();
+        retrace = true;
+    }
+    if let Some(cmd) = cnc_action {
+        run_reporting(app, cmd, json!({}));
+    }
     // A setting is settled when its pick, check or drag ends. Switching to Custom while a slider
     // still drags would remove the preset's Enhanced row from under it.
-    for RowsOutput { committed, .. } in [main, advanced] {
+    for RowsOutput { committed, .. } in [main, advanced, cnc] {
         if committed {
             st.preset = "Custom".into();
             retrace = true;

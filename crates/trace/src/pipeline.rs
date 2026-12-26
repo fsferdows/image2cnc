@@ -182,9 +182,13 @@ pub fn trace_watched(
         return Ok(TraceResult::default());
     }
     let mut out = trace_paths(img, params, max_anchors, steps)?;
+    let cleanup = super::cad_cleanup::CadCleanupOptions::from_params(params);
+    if cleanup.any_active() && params.mode != Mode::Logo {
+        super::cad_cleanup::cleanup_paths(&mut out.paths, &cleanup);
+    }
     if params.auto_grouping {
         // Abutting areas cannot overlap; stacked layers, Logo's shapes and stroked lines can.
-        let stacked = params.method == Method::Overlapping || params.mode == Mode::Logo || params.strokes;
+        let stacked = params.method == Method::Overlapping || params.mode == Mode::Logo || params.strokes || params.cnc_mode == super::params::CncMode::Centerline;
         out.parents = group::parents(&out.paths, img.width as usize, img.height as usize, stacked);
     }
     Ok(out)
@@ -209,6 +213,12 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
         Some(name) if params.ignore_white => Some(logo::parse_hex(name).ok_or_else(|| TraceError::BadPalette(name.clone()))?),
         _ => None,
     };
+    let isolated = params.isolate_subject.then(|| super::isolate::isolate_foreground(img));
+    let stage_img = isolated.as_ref().unwrap_or(img);
+    let normalized = params
+        .cnc_preprocess
+        .then(|| super::cnc_prep::normalize_for_cnc(stage_img, &super::cnc_prep::CncPrepOptions::default()));
+    let img = normalized.as_ref().unwrap_or(stage_img);
     // A JPEG's 8 x 8 block edges are smoothed away first (see `deblock`).
     let strength = match params.mode {
         Mode::BlackAndWhite => deblock::BLACK_AND_WHITE,
@@ -218,12 +228,16 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
     // A photo is traced from a copy with its noise smoothed away (see `smooth`); the deblocked copy is
     // dropped once it is smoothed.
     let photo = |img: &Raster| params.mode != Mode::BlackAndWhite && quantize::continuous_tone(img);
-    let prepared = match deblock::deblocked(img, strength) {
-        Some(deblocked) if photo(&deblocked) => Some(smooth::smoothed(&deblocked)),
-        Some(deblocked) if params.mode == Mode::BlackAndWhite => Some(deblock::anti_ring_bw(&deblocked).unwrap_or(deblocked)),
-        Some(deblocked) => Some(deblocked),
-        None if params.mode == Mode::BlackAndWhite => deblock::anti_ring_bw(img),
-        None => photo(img).then(|| smooth::smoothed(img)),
+    let prepared = if params.cnc_preprocess {
+        None
+    } else {
+        match deblock::deblocked(img, strength) {
+            Some(deblocked) if photo(&deblocked) => Some(smooth::smoothed(&deblocked)),
+            Some(deblocked) if params.mode == Mode::BlackAndWhite => Some(deblock::anti_ring_bw(&deblocked).unwrap_or(deblocked)),
+            Some(deblocked) => Some(deblocked),
+            None if params.mode == Mode::BlackAndWhite => deblock::anti_ring_bw(img),
+            None => photo(img).then(|| smooth::smoothed(img)),
+        }
     };
     let img = prepared.as_ref().unwrap_or(img);
     go_on()?;

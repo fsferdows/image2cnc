@@ -596,3 +596,43 @@ fn an_image_too_large_to_change_is_refused_before_it_is_decoded() {
     let within = run(10_631, 10_631);
     assert!(within.contains("the image's pixels can't be read"), "{within}");
 }
+
+#[test]
+fn cnc_stage1_and_stage2_commands_isolate_erase_rectify_and_normalize() {
+    // 1. Stage 1 Isolate Subject + Corner Strip on a 120x120 image with dark outer room border and central panel.
+    let panel = image::RgbaImage::from_fn(120, 120, |x, y| {
+        if !(24..96).contains(&x) || !(20..100).contains(&y) {
+            return image::Rgba([45, 50, 58, 255]);
+        }
+        // Central carved black square + door handle dot at (76, 60).
+        let frame = ((34..86).contains(&x) && (y == 32 || y == 88)) || ((32..88).contains(&y) && (x == 34 || x == 86));
+        let handle = (x as i32 - 76).pow(2) + (y as i32 - 60).pow(2) <= 16;
+        if frame || handle { image::Rgba([20, 16, 12, 255]) } else { image::Rgba([210, 180, 140, 255]) }
+    });
+    let (mut s, id) = open(&png(DynamicImage::ImageRgba8(panel)));
+    let iso = s.execute(super::ISOLATE_SUBJECT, &json!({ "crop": true })).unwrap();
+    assert_eq!(iso["changed"], 1);
+    assert!(image_of(&s, id).width < 110, "cropped room border down");
+
+    // 2. Stage 1 Erase / Mask Brush infills door handle at (76, 60) with surrounding wood surface.
+    let erase = s.execute(super::ERASE_MASK, &json!({ "points": [[76.0, 60.0]], "radius": 6.0, "inpaint": true })).unwrap();
+    assert_eq!(erase["changed"], 1);
+    let after_erase = pixels(&s, id).to_rgba8();
+    let p_handle = after_erase.get_pixel((76.0 - image_of(&s, id).xf.translation().x) as u32, (60.0 - image_of(&s, id).xf.translation().y) as u32);
+    assert!(p_handle[0] > 140, "handle inpainted to wood luminance: {p_handle:?}");
+
+    // 3. Stage 2 Deterministic Clean Lineart normalizes remaining image cleanly.
+    let prep = s.execute(super::CNC_PREPARE, &json!({})).unwrap();
+    assert_eq!(prep["changed"], 1);
+    let mono = pixels(&s, id).to_rgba8();
+    assert!(mono.pixels().all(|p| p[0] == p[1] && p[1] == p[2] && (p[0] == 0 || p[0] == 255)));
+
+    // 4. Stage 1 Perspective Crop rectifies a 4-corner quad on an 80x80 image.
+    let src = image::RgbaImage::from_fn(80, 80, |x, y| {
+        if (20..60).contains(&x) && (20..60).contains(&y) { image::Rgba([20, 40, 200, 255]) } else { image::Rgba([255, 255, 255, 255]) }
+    });
+    let (mut s2, id2) = open(&png(DynamicImage::ImageRgba8(src)));
+    let crop = s2.execute("object.perspectiveCrop", &json!({ "corners": [[20.0, 20.0], [60.0, 20.0], [60.0, 60.0], [20.0, 60.0]] })).unwrap();
+    assert_eq!(crop["id"], id2.0);
+    assert!(image_of(&s2, id2).width >= 16);
+}

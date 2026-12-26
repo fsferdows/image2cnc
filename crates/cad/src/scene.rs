@@ -1034,8 +1034,15 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// A line from `a` to `b` (document space).
+    /// A line from `a` to `b` (document space). Skips non-finite or zero-length entities.
     fn line(&mut self, a: Point, b: Point, style: &EntityStyle) {
+        if !(a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite()) {
+            return;
+        }
+        let (da, db) = (self.to_dxf * a, self.to_dxf * b);
+        if !(da.x.is_finite() && da.y.is_finite() && db.x.is_finite() && db.y.is_finite()) || da.distance(db) <= 1e-6 {
+            return;
+        }
         let (a, b) = (self.pt(a), self.pt(b));
         let layer = self.layer.clone();
         let h = self.handle();
@@ -1048,10 +1055,34 @@ impl<'a> Scene<'a> {
     /// vertex entity per point. `bulges`: the bulge (group 42) of the segment that starts at each
     /// point, in drawing space; empty for straight segments only.
     fn polyline(&mut self, pts: &[Point], bulges: &[f64], closed: bool, style: &EntityStyle, width: Option<f64>) {
-        if pts.len() < 2 {
+        let mut kept: Vec<(Point, f64)> = Vec::with_capacity(pts.len());
+        for (i, &p) in pts.iter().enumerate() {
+            let dp = self.to_dxf * p;
+            if !(p.x.is_finite() && p.y.is_finite() && dp.x.is_finite() && dp.y.is_finite()) {
+                continue;
+            }
+            let bulge = bulges.get(i).copied().filter(|b| b.is_finite()).unwrap_or(0.0);
+            if kept.last().is_some_and(|&(prev, _)| (self.to_dxf * prev).distance(dp) <= 1e-6) {
+                if bulge.abs() > 1e-6
+                    && let Some(last) = kept.last_mut()
+                {
+                    last.1 = bulge;
+                }
+                continue;
+            }
+            kept.push((p, bulge));
+        }
+        if closed
+            && kept.len() > 2
+            && (self.to_dxf * kept[0].0).distance(self.to_dxf * kept[kept.len() - 1].0) <= 1e-6
+        {
+            kept.pop();
+        }
+        if kept.len() < 2 {
             return;
         }
-        let pts: Vec<Point> = pts.iter().map(|p| self.pt(*p)).collect();
+        let pts: Vec<Point> = kept.iter().map(|&(p, _)| self.pt(p)).collect();
+        let clean_bulges: Vec<f64> = kept.iter().map(|&(_, b)| b).collect();
         let layer = self.layer.clone();
         let h = self.handle();
         // Bit 128: a linetype runs on through the vertices instead of restarting at each one.
@@ -1060,12 +1091,12 @@ impl<'a> Scene<'a> {
             self.e.entity("LWPOLYLINE", h, fixed::MODEL_RECORD, &layer, style, "AcDbPolyline");
             self.e.int(90, pts.len() as i64);
             self.e.int(70, flags);
-            if let Some(w) = width {
+            if let Some(w) = width.filter(|w| w.is_finite() && *w > 0.0) {
                 self.e.num(43, w);
             }
             for (i, p) in pts.iter().enumerate() {
                 self.e.xy(10, p.x, p.y);
-                if let Some(&b) = bulges.get(i).filter(|b| **b != 0.0) {
+                if let Some(&b) = clean_bulges.get(i).filter(|b| **b != 0.0) {
                     self.e.num(42, b);
                 }
             }
@@ -1075,7 +1106,7 @@ impl<'a> Scene<'a> {
         self.e.int(66, 1);
         self.e.xyz(10, 0.0, 0.0);
         self.e.int(70, flags);
-        if let Some(w) = width {
+        if let Some(w) = width.filter(|w| w.is_finite() && *w > 0.0) {
             self.e.num(40, w);
             self.e.num(41, w);
         }
@@ -1086,7 +1117,7 @@ impl<'a> Scene<'a> {
                 self.e.raw(100, "AcDb2dVertex");
             }
             self.e.xyz(10, p.x, p.y);
-            if let Some(&b) = bulges.get(i).filter(|b| **b != 0.0) {
+            if let Some(&b) = clean_bulges.get(i).filter(|b| **b != 0.0) {
                 self.e.num(42, b);
             }
         }
@@ -1222,13 +1253,27 @@ impl<'a> Scene<'a> {
             }
             last = seg.end();
         }
-        let n = (ctrl.len() - 1) / 3;
+        let raw_ctrl: Vec<Point> = ctrl
+            .iter()
+            .filter_map(|&p| {
+                let dp = self.to_dxf * p;
+                (p.x.is_finite() && p.y.is_finite() && dp.x.is_finite() && dp.y.is_finite()).then_some(p)
+            })
+            .collect();
+        if raw_ctrl.len() != ctrl.len() || raw_ctrl.len() < 4 {
+            return;
+        }
+        let span: f64 = raw_ctrl.windows(2).map(|w| (self.to_dxf * w[0]).distance(self.to_dxf * w[1])).sum();
+        if !span.is_finite() || span <= 1e-6 {
+            return;
+        }
+        let n = (raw_ctrl.len() - 1) / 3;
         let mut knots = vec![0.0; 4];
         for i in 1..n {
             knots.extend([i as f64; 3]);
         }
         knots.extend([n as f64; 4]);
-        let ctrl: Vec<Point> = ctrl.iter().map(|p| self.pt(*p)).collect();
+        let ctrl: Vec<Point> = raw_ctrl.iter().map(|p| self.pt(*p)).collect();
         let layer = self.layer.clone();
         let h = self.handle();
         self.e.entity("SPLINE", h, fixed::MODEL_RECORD, &layer, style, "AcDbSpline");

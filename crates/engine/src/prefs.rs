@@ -457,6 +457,12 @@ pub struct Prefs {
     /// preferences keeps it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub import_matches: Vec<cmd::importmatches::ImportMatch>,
+    /// Optional custom endpoint URL for AI lineart / subject isolation (empty = use `/api/cnc/*` proxy).
+    #[serde(default)]
+    pub cnc_ai_endpoint: String,
+    /// Optional BYOK API key override for local AI testing (never serialized to cloud/servers).
+    #[serde(default)]
+    pub cnc_ai_api_key: String,
 }
 
 /// The default Hold Shortcut Delay, in seconds (VectorCraft's own value).
@@ -676,6 +682,8 @@ impl Default for Prefs {
             blend_options: None,
             perspective_widget: Default::default(),
             import_matches: vec![],
+            cnc_ai_endpoint: String::new(),
+            cnc_ai_api_key: String::new(),
         }
     }
 }

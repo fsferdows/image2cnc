@@ -849,6 +849,56 @@ fn the_cnc_preset_writes_version_2000_in_millimeters_with_type_as_paths_and_stro
     assert_eq!(DxfPreset::from_id(" CNC "), Some(DxfPreset::Cnc));
 }
 
+#[test]
+fn cnc_dxf_drops_degenerate_and_non_finite_entities_and_roundtrips() {
+    use vectorcraft_geom::{BezPath, SubPath};
+    let d = doc_with(|d| {
+        let valid_rect = shapes::rectangle(Rect::new(10.0, 10.0, 120.0, 80.0));
+        let valid_slat = PathData::single(SubPath::polyline(&[Point::new(20.0, 45.0), Point::new(110.0, 45.0)], false));
+        let mut arch_bp = BezPath::new();
+        arch_bp.move_to((25.0, 35.0));
+        arch_bp.curve_to((45.0, 15.0), (85.0, 15.0), (105.0, 35.0));
+        let arch = PathData::from_bezpath(&arch_bp);
+        let zero_line = PathData::single(SubPath::polyline(&[Point::new(15.0, 15.0), Point::new(15.0, 15.0)], false));
+        let dup_poly = PathData::single(SubPath::polyline(
+            &[Point::new(10.0, 20.0), Point::new(10.0, 20.0), Point::new(60.0, 20.0)],
+            false,
+        ));
+        let nan_path = PathData::single(SubPath::polyline(
+            &[Point::new(f64::NAN, 10.0), Point::new(40.0, 10.0)],
+            false,
+        ));
+        vec![
+            path(d, valid_rect, Paint::None, Paint::solid(Color::BLACK), 1.0),
+            path(d, valid_slat, Paint::None, Paint::solid(Color::BLACK), 1.0),
+            path(d, arch, Paint::None, Paint::solid(Color::BLACK), 1.0),
+            path(d, zero_line, Paint::None, Paint::solid(Color::BLACK), 1.0),
+            path(d, dup_poly, Paint::None, Paint::solid(Color::BLACK), 1.0),
+            path(d, nan_path, Paint::None, Paint::solid(Color::BLACK), 1.0),
+        ]
+    });
+    let o = DxfOptions { region: d.artboards[0].rect, ..DxfPreset::Cnc.options() };
+    let out = export(&d, &o).unwrap();
+    let text = std::str::from_utf8(&out.bytes).unwrap();
+    assert!(!text.contains("NaN") && !text.contains("inf") && !text.contains("Infinity"), "non-finite coords in DXF");
+
+    let p = pairs(&out.bytes);
+    assert_eq!(header(&p, "$ACADVER").as_deref(), Some("AC1015"));
+    let ents = entities(&out);
+    assert_eq!(ents.len(), 4, "expected rect + slat + arch spline + deduped poly (zero_line and nan_path dropped): {ents:?}");
+    for e in &ents {
+        if kind(e) == "LWPOLYLINE" {
+            let xs = all(e, 10);
+            let ys = all(e, 20);
+            assert!(xs.len() >= 2 && ys.len() >= 2, "polyline missing vertices: {e:?}");
+            let span: f64 = xs.windows(2).zip(ys.windows(2)).map(|(dx, dy)| (dx[1] - dx[0]).hypot(dy[1] - dy[0])).sum();
+            assert!(span > 1e-3, "zero-length polyline emitted: {e:?}");
+        }
+    }
+    let imported = import(&out.bytes, &ImportOptions::default()).expect("DXF R2000 CNC export round-trips via import");
+    assert!(!imported.document.layers.is_empty());
+}
+
 /// A 4 × 2 px PNG placed at (10, 20) under key `raster-1`, and before it in paint order
 /// `fill`'s rectangle.
 fn image_and_fill_doc(fill: Paint) -> Document {

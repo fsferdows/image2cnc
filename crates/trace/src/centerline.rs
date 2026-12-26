@@ -44,12 +44,10 @@ pub(crate) struct Line {
     pub square: bool,
 }
 
-/// The lines of colour `label` in `labels` (`w` × `h`, row-major) no wider than `max_width`
-/// pixels, and which pixels they cover (to leave out of the filled areas).
-/// `ink` is the colour of the layer's ink in `img` (its palette colour; in Black and White the
-/// image's own black), which the lines' middles and widths are read against.
+/// Centerlines of `label`, optionally forcing all groove components to skeletonize (`force_all`)
+/// instead of falling back to double-walled filled outlines on wide strokes.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lines(
+pub(crate) fn lines_with_options(
     labels: &[u16],
     label: u16,
     w: usize,
@@ -58,6 +56,7 @@ pub(crate) fn lines(
     img: &Raster,
     ink: [f64; 3],
     style: &Style,
+    force_all: bool,
 ) -> (Vec<bool>, Vec<Line>) {
     let mut out = vec![];
     let Some(n) = w.checked_mul(h).filter(|&n| n > 0 && n as u64 <= crate::MAX_PIXELS && n == labels.len()) else { return (vec![], out) };
@@ -96,11 +95,12 @@ pub(crate) fn lines(
         cells_left = left;
         let Some(dt) = distance::squared(&g.on, g.w, g.h) else { continue };
         let widest = 2.0 * f64::from(dt.iter().copied().fold(0.0f32, f32::max)).sqrt() - 1.0;
-        let found = if widest > max_width {
+        let eff_max = if force_all { widest.max(max_width) } else { max_width };
+        let found = if !force_all && widest > max_width {
             // A wider shape keeps its wide part as an area; its thin features are lines.
             arm_lines(&g, &dt, w, max_width, img, ink, style, &mut cells_left)
         } else {
-            trace_line(g, &dt, comp.len(), max_width, img, ink, style, None).map(|line| (comp, line)).into_iter().collect()
+            trace_line(g, &dt, comp.len(), eff_max, img, ink, style, None).map(|line| (comp, line)).into_iter().collect()
         };
         for (pixels, line) in found {
             for &i in &pixels {
@@ -334,7 +334,7 @@ fn trace_line(
         ((-length + (length * length + 4.0 * px).sqrt()) / 2.0).clamp(1.0, max_width.max(1.0))
     };
     let coarse = width(&runs);
-    let ink = Ink { img, color: ink, reach: (max_width / 2.0).ceil().clamp(1.0, 64.0) as i64 + 2 };
+    let ink = Ink { img, color: ink, reach: (max_width / 2.0).ceil().clamp(1.0, 128.0) as i64 + 2 };
     let (mut widths, mut soft, mut read) = (vec![], 0usize, 0usize);
     for r in &mut runs {
         let n = r.pts.len();
@@ -352,7 +352,7 @@ fn trace_line(
                 continue;
             }
             let (a, b) = if r.closed {
-                (*old.get((i + n - 2 % n) % n)?, *old.get((i + 2) % n)?)
+                (*old.get((i + n - 2.min(n)) % n)?, *old.get((i + 2) % n)?)
             } else {
                 (*old.get(i.saturating_sub(2))?, *old.get((i + 2).min(n - 1))?)
             };

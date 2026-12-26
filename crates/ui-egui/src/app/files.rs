@@ -43,5 +43,40 @@ impl VectorcraftApp {
             crate::file_asks::as_automated(self, automated, |app| io::open_bytes_reporting(app, &name, &bytes));
         }
         place::drain(self);
+        self.drain_cnc_ai();
+    }
+
+    fn drain_cnc_ai(&mut self) {
+        let responses: Vec<crate::services::CncAiResponse> = self
+            .services
+            .cnc_ai_inbox
+            .as_ref()
+            .map(|q| std::mem::take(&mut *q.lock().unwrap_or_else(|e| e.into_inner())))
+            .unwrap_or_default();
+        for res in responses {
+            if !self.session.active().is_some_and(|d| d.uid == res.doc_uid) {
+                continue;
+            }
+            match res.result {
+                Ok(Some(png_b64)) => {
+                    match self.run("addon.image.cncPrepare", serde_json::json!({ "ids": [res.node_id], "pngBase64": png_b64 })) {
+                        Ok(_) => self.status("AI CNC clean lineart applied"),
+                        Err(e) => self.status(e),
+                    }
+                }
+                Ok(None) => {
+                    let cmd = if res.task == "isolate" { "addon.image.isolateSubject" } else { "addon.image.cncPrepare" };
+                    match self.run(cmd, serde_json::json!({ "ids": [res.node_id] })) {
+                        Ok(_) => self.status("Applied deterministic local CNC cleanup"),
+                        Err(e) => self.status(e),
+                    }
+                }
+                Err(msg) => {
+                    let cmd = if res.task == "isolate" { "addon.image.isolateSubject" } else { "addon.image.cncPrepare" };
+                    let _ = self.run(cmd, serde_json::json!({ "ids": [res.node_id] }));
+                    self.status(format!("AI unavailable ({msg}); applied local deterministic CNC cleanup"));
+                }
+            }
+        }
     }
 }

@@ -12,6 +12,7 @@ pub mod contour;
 pub mod corner_tool;
 pub mod enclosing_lasso;
 pub mod extend_path;
+pub mod image_erase;
 pub mod measure_inspect;
 pub mod parametric_shape;
 pub mod polygonal_lasso;
@@ -68,6 +69,7 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
         enclosing_lasso::ID => Box::new(enclosing_lasso::EnclosingLassoTool::default()),
         contour::ID => Box::new(contour::ContourTool::default()),
         box3d::ID => Box::new(box3d::Box3dTool::default()),
+        image_erase::ID => Box::new(image_erase::ImageEraseTool::default()),
         polygonal_lasso::ID => Box::new(polygonal_lasso::PolygonalLassoTool::default()),
         _ => return None,
     })
